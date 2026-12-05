@@ -1,6 +1,6 @@
 # Hedera testnet runs the Prague EVM. Pin it so a newer solc does not
-# default to a later hard fork. No RPC URL is configured in Phase 0,
-# so forge cannot broadcast a deployment from this file alone.
+# default to a later hard fork. No RPC URL is configured, so this file
+# cannot broadcast a deployment.
 [profile.default]
 src = "src"
 out = "out"
@@ -12,3 +12,9 @@ evm_version = "prague"
 optimizer = true
 optimizer_runs = 200
 auto_detect_solc = false
+auto_detect_remappings = false
+remappings = [
+  "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+  "forge-std/=lib/forge-std/src/",
+]
+fs_permissions = [{ access = "read", path = "../packages/shared/test/fixtures" }]

@@ -1,0 +1,239 @@
+# Payblo protocol
+
+This is the phase 1 settlement spec. The executable checks live in
+`packages/shared`. The Solidity interfaces in `contracts/src` name the
+same operations for phase 2. They do not hold balances.
+
+## Architecture
+
+A customer locks an authorization in the settlement vault. Settlers quote
+an attempt. The chosen settler starts an off-chain INR payout. An
+authorized verifier, who is not that settler, attests the provider result.
+The vault then releases reimbursement and the service fee, or records a
+verified failure.
+
+JEV may rank candidates. It does not create them, sign them, or settle them.
+The candidate set is built and checked by deterministic code before the
+model sees it, and the selection is checked again against fresh state
+before anything is executed.
+
+Bonds live in the settler registry. Customer deposits live in the vault.
+One balance cannot be used as the other.
+
+## Units
+
+- Settlement-asset amounts are integers in that token's native units.
+  The field suffix `Usdc` means the configured USDC-compatible asset. Do
+  not assume 6 decimals until the token's `decimals()` value is read.
+- INR amounts are integers in paise.
+- Fees expressed as rates use basis points. 10_000 bps is 100 percent.
+  `feeFromBps` rounds down.
+- JSON serializes these integers as canonical decimal strings: no sign,
+  fraction, exponent, or leading zeros.
+- Solidity uses `uint256`. TypeScript uses `bigint`. Authorization,
+  accounting, and settlement do not use floating point.
+
+## Accounting
+
+For one payout:
+
+```
+totalDebitUsdc = principalUsdc + feeUsdc
+```
+
+`totalDebitUsdc` must be less than or equal to the intent's `maxDebitUsdc`.
+`feeUsdc` must be less than or equal to `maxFeeUsdc`. `amountInrPaise` must
+be at least `minInrPaise`. Principal and the INR amount must be positive.
+
+The vault has one settlement token, set at deployment. Settler bonds use
+that same token. Creating an order locks `maxDebitUsdc` from the customer's
+available balance. Assignment reserves exactly `principalUsdc` as bond.
+There is no bond slashing. Starting payment adds `principalUsdc` to the
+settler's outstanding exposure and stores a provider-scoped reference hash.
+
+On verified success:
+
+- Locked funds decrease by the whole authorization.
+- Unused authorization (`maxDebitUsdc - totalDebitUsdc`) returns to available.
+- `principalUsdc` is reimbursement to the settler. It is not earned fees.
+- `feeUsdc` is the only amount added to earned fees.
+- Reserved bond and exposure for that order are released.
+
+On cancel from `LOCKED` or verified `FINAL_FAILED`, the locked
+authorization returns to available balance. It is not a second refund.
+Earned fees do not change. Cancellation is rejected while `PAYING` or
+`RECONCILING`.
+
+Pending and unknown provider status copy the ledgers through unchanged.
+A timeout is not a failure and does not release the lock.
+
+`reportedFiatLiquidity` on a settler is simulated demo paise. It is not
+part of bond accounting and is not checked against an on-chain balance.
+
+## Data
+
+`PayoutIntent`: `intentId`, `owner`, `recipientCommitment`,
+`settlementAsset`, `maxDebitUsdc`, `maxFeeUsdc`, `minInrPaise`,
+`riskPreference`, `deadline`.
+
+The recipient commitment is
+
+```
+keccak256(abi.encode(
+  keccak256("Payblo.Recipient.v1"),
+  orderId,
+  keccak256(bytes(normalizedRecipient)),
+  salt
+))
+```
+
+Normalization is Unicode NFC, trim, then lowercase. `salt` is 32 non-zero
+random bytes. The raw recipient and the salt stay off chain. No protocol
+function accepts either one.
+
+A provider reference is
+
+```
+keccak256(abi.encode(
+  keccak256("Payblo.ProviderRef.v1"),
+  providerId,
+  keccak256(bytes(trimmedReference))
+))
+```
+
+The hash is bound to the order and attempt before the external payout.
+The terminal attestation must carry that same hash. A reference is unique
+across orders and attempts. The provider id keeps two providers from
+colliding when their own reference strings match.
+
+Daily policy spend resets at 00:00:00 UTC. `utcDayStart` is the timestamp
+divided by 86400, then multiplied by 86400. `ensNamehash` is the settler's
+canonical identity. The registry does not store a display name.
+
+`Quote`: `orderId`, `attempt`, `settler`, `recipientCommitment`,
+`settlementAsset`, `principalUsdc`, `feeUsdc`, `amountInrPaise`, `expiry`,
+`nonce`. `SignedQuote` adds a 65-byte signature. Phase 1 checks the width
+only. Phase 2 must recover the settler.
+
+`SettlementAttempt`: `orderId`, `attempt`, `settler`, `providerRef`,
+`providerStatus`.
+
+`PayoutAttestation`: the quote's economic fields plus `providerRefHash`,
+`status`, and `timestamp`. Status is `SUCCESS` or `FINAL_FAILURE`. Pending
+and unknown are not attestations.
+
+`SettlerState`: `agentId`, `ensNamehash`, `account`, `totalBond`,
+`reservedBond`, `availableBond`, `reportedFiatLiquidity`,
+`outstandingExposure`, `availability`. Available bond must equal total bond
+minus reserved bond.
+
+`ExecutionPolicy`: `maxOrderAmount`, `maxDailySpend`, `maxFee`,
+`maxSlippageBps`, `allowedAssets`, `allowedChains`, `expiry`. The caller
+supplies `spentTodayUsdc`. The day boundary is owned by that caller.
+
+`DecisionReceipt` stores an `AgentDecision` and the fresh state hash.
+The decision has the candidate set, the selected id or null, a selection
+mode, optional confidence in basis points, a summary, the input state hash,
+and optional model latency.
+
+## State machine
+
+States: `LOCKED`, `ASSIGNED`, `PAYING`, `RECONCILING`, `FINAL_FAILED`,
+`SETTLED`, `CANCELLED`.
+
+```
+LOCKED -> ASSIGNED
+LOCKED -> CANCELLED
+ASSIGNED -> PAYING
+ASSIGNED -> LOCKED          only if initiation is prevented
+PAYING -> RECONCILING
+PAYING -> SETTLED
+PAYING -> FINAL_FAILED
+RECONCILING -> SETTLED
+RECONCILING -> FINAL_FAILED
+FINAL_FAILED -> LOCKED      only after verified terminal non-payment
+FINAL_FAILED -> CANCELLED
+```
+
+`SETTLED` and `CANCELLED` have no exits.
+
+Attempt 0 means no quote has been assigned. Each assignment uses exactly
+the current attempt plus one. Invalidating an assignment does not reuse
+that attempt. Every provider transfer uses a new 32-byte reference.
+Only a verified terminal failure authorizes another attempt. A successful
+order cannot settle again. A cancelled order cannot be executed.
+
+The same enum order is in `PaybloTypes.OrderState`.
+
+## Contracts
+
+`ISettlementVault`: deposit, create and lock an order, assign a signed
+quote, mark payment initiated, release after success, record terminal
+failure, cancel. The verifier calls the two attestation functions and
+cannot be the settler named in the attestation.
+
+`ISettlerRegistry`: register, deposit bond, reserve bond, release bond,
+withdraw unreserved bond, activate or deactivate. Deactivation does not
+cancel a payment that already started.
+
+`PaybloEIP712` computes the digests below. It holds no tokens. Phase 2
+contracts use these type hashes rather than a second encoding.
+
+## EIP-712
+
+Domain name `Payblo`, version `1`, plus chain id and verifying contract.
+
+Quote type, in order:
+
+```
+Quote(bytes32 orderId,uint256 attempt,address settler,bytes32 recipientCommitment,address settlementAsset,uint256 principalUsdc,uint256 feeUsdc,uint256 amountInrPaise,uint256 expiry,uint256 nonce)
+```
+
+Attestation type, in order. `status` is `uint8`: `SUCCESS` is 0 and
+`FINAL_FAILURE` is 1.
+
+```
+PayoutAttestation(bytes32 orderId,uint256 attempt,address settler,bytes32 recipientCommitment,address settlementAsset,uint256 principalUsdc,uint256 feeUsdc,uint256 amountInrPaise,bytes32 providerRefHash,uint8 status,uint256 timestamp)
+```
+
+`packages/shared/test/fixtures/digests.json` is synthetic. Solidity and
+TypeScript both assert those digests. Changing any signed field changes
+the digest. The fixture is not a deployment or a signature.
+
+## AI boundary
+
+Selection modes are `JEV_ASSISTED`, `DETERMINISTIC`, `ABSTAINED`, and
+`FALLBACK`.
+
+The model cannot add an executable action, authorize spending, sign a
+transaction, override a limit, declare a payout successful, or skip
+reconciliation. `ABSTAINED` selects nothing. Any other mode must name an
+id in the candidate set. The fresh state hash must equal the hash the
+decision was made against. A receipt that passes these checks is still
+not permission to move funds.
+
+There is no JEV client in this phase.
+
+## Trust
+
+- The vault's token is trusted to report its own decimals and to transfer
+  the amount requested. That address is configuration, not a constant in
+  this spec.
+- The verifier key is trusted to attest provider evidence. The settler is
+  not.
+- Quote signatures must recover the settler. Attestation signatures must
+  recover the verifier. Phase 1 checks digest bytes, not recovery.
+- ENS names are stored for discovery. Registration does not prove control
+  of the name.
+- Simulated fiat liquidity can be wrong. Bond and exposure cannot be
+  replaced by it.
+
+## Unresolved
+
+- The Hedera testnet token address and its decimals.
+- The reference rate used to enforce `maxSlippageBps`. The field is
+  checked only for the range 0 to 10_000.
+- The provider evidence format, the verifier key, and the Cashfree sandbox
+  mapping onto `providerRefHash`.
+Unused authorization returns to available balance at settlement or at a
+safe cancellation, not at assignment.

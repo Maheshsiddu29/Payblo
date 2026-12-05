@@ -1,0 +1,38 @@
+{
+  "description": "Synthetic EIP-712 vectors. Not a deployment, a signature, or a transaction.",
+  "domain": {
+    "name": "Payblo",
+    "version": "1",
+    "chainId": "296",
+    "verifyingContract": "0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f"
+  },
+  "quote": {
+    "orderId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "attempt": "1",
+    "settler": "0x2222222222222222222222222222222222222222",
+    "recipientCommitment": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "settlementAsset": "0x4444444444444444444444444444444444444444",
+    "principalUsdc": "1000000",
+    "feeUsdc": "25000",
+    "amountInrPaise": "8350000",
+    "expiry": "1893456000",
+    "nonce": "7"
+  },
+  "attestation": {
+    "orderId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "attempt": "1",
+    "settler": "0x2222222222222222222222222222222222222222",
+    "recipientCommitment": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "settlementAsset": "0x4444444444444444444444444444444444444444",
+    "principalUsdc": "1000000",
+    "feeUsdc": "25000",
+    "amountInrPaise": "8350000",
+    "providerRefHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+    "status": "SUCCESS",
+    "timestamp": "1893456001"
+  },
+  "quoteTypehash": "0x0e382ba862a295d69e86d1ffd4cf306833f09e822385c6eedd79c8e1797a650c",
+  "attestationTypehash": "0x8dc5be3ea15dcdf9c9d6196b3ab02fde467b3e85a8d42c09ed4efd0dd27a3734",
+  "quoteDigest": "0x077c0d723b3f2f37cf929b9e53f903e8e327406b4461a280bb2dbf83b6c48722",
+  "attestationDigest": "0xb9b89d815addf10c5a66db052d49aeabbe5d6ae1bfd979941a40d6aa053b96f8"
+}

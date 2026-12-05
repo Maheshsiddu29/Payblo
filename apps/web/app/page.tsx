@@ -1,5 +1,5 @@
 /**
- * Landing page for the Phase 0 build.
+ * Landing page for the current Payblo build.
  *
  * Inputs: none.
  *
@@ -11,22 +11,22 @@
 export default function HomePage() {
   return (
     <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-16">
-      <p className="text-sm font-medium tracking-wide text-zinc-500">Phase 0</p>
+      <p className="text-sm font-medium tracking-wide text-zinc-500">Phase 1</p>
       <h1 className="mt-3 text-4xl font-semibold tracking-tight">Payblo</h1>
       <p className="mt-4 text-lg leading-relaxed text-zinc-700">
-        Autonomous agents will compete to settle cross-border payouts. This
-        build is the project foundation. It does not move money.
+        Autonomous agents will compete to settle cross-border payouts. The
+        protocol is specified. This page does not move money.
       </p>
       <dl className="mt-10 space-y-5 text-sm leading-6 text-zinc-700">
         <div>
           <dt className="font-medium text-zinc-950">Working now</dt>
-          <dd>The workspace, an API health check, and this page.</dd>
+          <dd>The workspace, the protocol types, an API health check, and this page.</dd>
         </div>
         <div>
           <dt className="font-medium text-zinc-950">Not built yet</dt>
           <dd>
-            Settlement contracts, agent quotes, balances, payroll, and
-            USDC-to-INR payouts.
+            The vault, bond transfers, live quotes, balances, and USDC-to-INR
+            payouts.
           </dd>
         </div>
       </dl>

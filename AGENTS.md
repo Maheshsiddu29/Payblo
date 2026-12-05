@@ -116,3 +116,10 @@ including failures.
 Phase 0 is the workspace, Foundry config, `GET /healthz`, the landing
 page, env example, and these docs. It does not include settlement logic,
 agent strategies, payment providers, or a deployment.
+
+## Phase 1 boundary
+
+Phase 1 is the shared protocol in `packages/shared`, the Solidity
+interfaces, and `docs/PROTOCOL.md`. It does not move vault balances, post
+bonds, call JEV, or integrate a payout provider. Phase 2 implements the
+vault and registry. Do not start it unless asked.
