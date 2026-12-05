@@ -113,8 +113,7 @@ interface ISettlementVault {
     ///      exposure. Reverts if the order is already settled.
     /// @param attestation Verifier evidence for this attempt.
     /// @param signature 65-byte verifier signature over the attestation digest.
-    function releaseAfterSuccess(PaybloTypes.PayoutAttestation calldata attestation, bytes calldata signature)
-        external;
+    function releaseAfterSuccess(PaybloTypes.PayoutAttestation calldata attestation, bytes calldata signature) external;
 
     /// @notice Records verified terminal non-payment.
     /// @dev Caller must be the verifier and must not be the attestation settler.

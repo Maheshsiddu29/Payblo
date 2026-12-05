@@ -31,7 +31,7 @@ contract PaybloEIP712 is EIP712 {
     ///      Does not recover a signer and does not broadcast a transaction.
     /// @param quote Quote whose amounts are native token units or paise.
     /// @return digest 32-byte EIP-712 digest.
-    function hashQuote(PaybloTypes.Quote calldata quote) external view returns (bytes32 digest) {
+    function hashQuote(PaybloTypes.Quote calldata quote) public view returns (bytes32 digest) {
         digest = _hashTypedDataV4(
             keccak256(
                 abi.encode(
@@ -56,11 +56,7 @@ contract PaybloEIP712 is EIP712 {
     ///      Does not recover a signer and does not broadcast a transaction.
     /// @param attestation Attestation whose status is SUCCESS or FINAL_FAILURE.
     /// @return digest 32-byte EIP-712 digest.
-    function hashAttestation(PaybloTypes.PayoutAttestation calldata attestation)
-        external
-        view
-        returns (bytes32 digest)
-    {
+    function hashAttestation(PaybloTypes.PayoutAttestation calldata attestation) public view returns (bytes32 digest) {
         digest = _hashTypedDataV4(
             keccak256(
                 abi.encode(

@@ -18,3 +18,11 @@ remappings = [
   "forge-std/=lib/forge-std/src/",
 ]
 fs_permissions = [{ access = "read", path = "../packages/shared/test/fixtures" }]
+
+[fuzz]
+runs = 128
+
+[invariant]
+runs = 32
+depth = 20
+fail_on_revert = false

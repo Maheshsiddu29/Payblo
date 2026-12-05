@@ -120,6 +120,9 @@ agent strategies, payment providers, or a deployment.
 ## Phase 1 boundary
 
 Phase 1 is the shared protocol in `packages/shared`, the Solidity
-interfaces, and `docs/PROTOCOL.md`. It does not move vault balances, post
-bonds, call JEV, or integrate a payout provider. Phase 2 implements the
-vault and registry. Do not start it unless asked.
+interfaces, and `docs/PROTOCOL.md`.
+
+## Phase 2 boundary
+
+Phase 2 is `SettlementVault` and `SettlerRegistry`, plus their tests.
+Do not add JEV, ENS proof, Uniswap, Cashfree, or a deployment unless asked.

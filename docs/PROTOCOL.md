@@ -1,8 +1,8 @@
 # Payblo protocol
 
-This is the phase 1 settlement spec. The executable checks live in
-`packages/shared`. The Solidity interfaces in `contracts/src` name the
-same operations for phase 2. They do not hold balances.
+This is the settlement spec. The TypeScript checks live in
+`packages/shared`. `SettlementVault` and `SettlerRegistry` implement the
+accounting below. They are not audited.
 
 ## Architecture
 
@@ -227,6 +227,54 @@ There is no JEV client in this phase.
   of the name.
 - Simulated fiat liquidity can be wrong. Bond and exposure cannot be
   replaced by it.
+
+## Roles
+
+The vault owner sets the coordinator and the attestor. Those two accounts
+must be different. The owner can pause. The owner cannot withdraw customer
+funds.
+
+The coordinator assigns quotes, clears an assignment that never started
+payment, binds the provider reference, and opens reconciliation. The
+customer deposits, creates an order, reopens a verified failure, cancels,
+and withdraws available funds. The attestor signs success and final-failure
+attestations. Anyone may submit that signature. The recovered signer must
+be the attestor and must not be the settler on the attestation.
+
+The registry owner sets the vault once. Only that vault reserves or
+releases bond. A settler registers its own account, deposits, withdraws
+unreserved bond, and activates itself.
+
+Pause blocks new deposits, orders, assignments, payment starts, bond
+deposits, and new reservations. It does not block reconciliation,
+settlement, verified failure, cancellation, release, or withdrawal of
+funds that are already free.
+
+## Invariants
+
+- Vault token balance is at least customer available plus locked funds.
+  `customerLiability` tracks that sum.
+- Registry token balance is at least `totalRecordedBond`.
+- Reserved bond is never greater than total bond.
+- An order releases settlement funds once, through `SETTLED`.
+- An order returns locked funds once, through `CANCELLED`.
+- `PAYING` and `RECONCILING` cannot start another attempt.
+- A bad signature, the wrong role, or a stale quote does not move funds.
+- An attestation for a different attempt does not settle the current one.
+- A provider reference hash cannot be reused.
+
+There is no bond slashing.
+
+## Known limitations
+
+- One settlement token per vault. Fee-on-transfer tokens are rejected.
+- The attestor is trusted. A bad attestation can settle or fail an order.
+- The coordinator is trusted to bind the provider reference it actually uses.
+- Daily spend and slippage limits are off chain. The vault enforces the
+  locked authorization, not the execution policy.
+- ENS namehash is stored and not proven.
+- No proxy, no JEV client, and no payout-provider client.
+- These contracts have tests, not an audit.
 
 ## Unresolved
 
