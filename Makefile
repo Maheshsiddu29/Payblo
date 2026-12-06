@@ -1,10 +1,7 @@
 # Payblo developer commands. Run `make help` to list targets.
 #
 # These targets wrap the pnpm scripts and Foundry commands from README.md.
-#
-# Exactly one target sends a transaction: deploy-hedera-broadcast. Every other
-# target is read-only or local. deploy-hedera-dry simulates the same deployment
-# and sends nothing, so run that first.
+# None of them deploy contracts or send transactions.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -13,18 +10,10 @@ CONTRACTS := contracts
 NODE_MAJOR_MIN := 22
 PNPM_VERSION := 11.19.0
 
-# Hedera testnet, EVM chain 296.
-HEDERA_TESTNET_RPC_URL ?= https://testnet.hashio.io/api
-# USDC on Hedera testnet, token id 0.0.429274, as published by Circle. Its EVM
-# address is the token id in hex. Hedera testnet carries many unrelated tokens
-# whose symbol is also "USDC", so the address is what identifies it.
-HEDERA_USDC ?= 0x0000000000000000000000000000000000068cda
-
 .PHONY: help check-tools setup submodules install env \
 	build typecheck test \
 	contracts-build contracts-test contracts-fmt contracts-fmt-check contracts-sizes \
-	dev-api dev-web check clean \
-	verify-settlement-token deploy-hedera-dry deploy-hedera-broadcast
+	dev-api dev-web check clean
 
 help: ## List targets.
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -91,33 +80,6 @@ contracts-sizes: ## Show compiled contract sizes.
 # --- Aggregate -------------------------------------------------------------
 
 check: typecheck test contracts-fmt-check contracts-build contracts-test ## Run every check CI would run.
-
-verify-settlement-token: ## Read the settlement token's decimals and symbol through the Hedera node.
-	@# An HTS token has no EVM bytecode: it is an EIP-7702 delegation to the
-	@# HTS system contract at 0x167, which only the network resolves. A local
-	@# simulation therefore cannot read it, so this check has to run against
-	@# the node. Run it before any broadcast.
-	@echo "token    $(HEDERA_USDC)"
-	@echo -n "chain id "; cast chain-id --rpc-url $(HEDERA_TESTNET_RPC_URL)
-	@echo -n "decimals "; cast call $(HEDERA_USDC) "decimals()(uint8)" --rpc-url $(HEDERA_TESTNET_RPC_URL)
-	@echo -n "symbol   "; cast call $(HEDERA_USDC) "symbol()(string)" --rpc-url $(HEDERA_TESTNET_RPC_URL)
-
-deploy-hedera-dry: ## Simulate the Hedera testnet deployment. Sends no transaction.
-	@# Requires VAULT_OWNER, COORDINATOR and ATTESTOR in the environment.
-	@# VAULT_OWNER must be the deploying account: setVault is onlyOwner and
-	@# can be called only once.
-	cd $(CONTRACTS) && SETTLEMENT_TOKEN=$(HEDERA_USDC) ALLOW_UNVERIFIABLE_TOKEN=true \
-		forge script script/Deploy.s.sol:Deploy \
-		--rpc-url $(HEDERA_TESTNET_RPC_URL) --sender $$VAULT_OWNER
-
-deploy-hedera-broadcast: verify-settlement-token ## Broadcast the Hedera testnet deployment. Prompts for the key.
-	@# The only target that sends a transaction. --interactive prompts for the
-	@# deploying key, so it never enters the environment, the shell history, or
-	@# the process arguments.
-	cd $(CONTRACTS) && SETTLEMENT_TOKEN=$(HEDERA_USDC) ALLOW_UNVERIFIABLE_TOKEN=true \
-		forge script script/Deploy.s.sol:Deploy \
-		--rpc-url $(HEDERA_TESTNET_RPC_URL) --sender $$VAULT_OWNER \
-		--broadcast --interactive 1
 
 clean: ## Remove build output (dist, .next, Foundry out and cache).
 	rm -rf apps/api/dist packages/shared/dist apps/web/.next
