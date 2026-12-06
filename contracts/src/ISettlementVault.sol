@@ -68,7 +68,10 @@ interface ISettlementVault {
     /// @notice Creates an order and locks the customer's maximum debit.
     /// @dev Moves maxDebitUsdc from available to locked. The raw recipient id is not
     ///      an argument. Reverts if the owner lacks available balance, the debit or
-    ///      minimum INR is zero, or the deadline is not in the future.
+    ///      minimum INR is zero, or the deadline is not in the future. Reverts if
+    ///      intentId is zero or this owner already consumed it into an order; this is
+    ///      the exact on-chain link between an intent and the order it created, and an
+    ///      indexer must read it from IntentConsumed rather than infer it.
     /// @param intent Customer authorization. Amounts are native units or paise.
     /// @return orderId Id of the new order, which starts in LOCKED at attempt zero.
     function createAndLockOrder(PaybloTypes.PayoutIntent calldata intent) external returns (bytes32 orderId);

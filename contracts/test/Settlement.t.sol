@@ -2,6 +2,7 @@
 pragma solidity 0.8.30;
 
 import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {ISettlerRegistry} from "../src/ISettlerRegistry.sol";
 import {ISettlementVault} from "../src/ISettlementVault.sol";
 import {PaybloTypes} from "../src/PaybloTypes.sol";
@@ -24,6 +25,7 @@ contract SettlementSetup is Test {
     uint256 internal settlerKey = 0x511;
     uint256 internal attestorKey = 0xA77;
     uint256 internal nonce = 1;
+    uint256 internal intentNonce = 1;
     address internal owner = makeAddr("owner");
     address internal coordinator = makeAddr("coordinator");
     address internal customer = makeAddr("customer");
@@ -94,7 +96,7 @@ contract SettlementSetup is Test {
     /// @return orderId New order id.
     function _create() internal returns (bytes32 orderId) {
         PaybloTypes.PayoutIntent memory intent = PaybloTypes.PayoutIntent({
-            intentId: keccak256("intent"),
+            intentId: keccak256(abi.encode("intent", intentNonce++)),
             owner: customer,
             recipientCommitment: keccak256("commitment"),
             settlementAsset: address(token),
@@ -213,6 +215,151 @@ contract SettlementTest is SettlementSetup {
         assertEq(vault.availableBalance(customer), 0);
         assertEq(vault.lockedBalance(customer), 0);
         assertEq(token.balanceOf(address(vault)), 0);
+    }
+
+    /// @notice A zero intent id is rejected before any balance moves.
+    function test_createAndLockOrderRejectsZeroIntentId() public {
+        PaybloTypes.PayoutIntent memory intent = PaybloTypes.PayoutIntent({
+            intentId: bytes32(0),
+            owner: customer,
+            recipientCommitment: keccak256("commitment"),
+            settlementAsset: address(token),
+            maxDebitUsdc: MAX_DEBIT,
+            maxFeeUsdc: MAX_FEE,
+            minInrPaise: MIN_INR,
+            riskPreference: PaybloTypes.RiskPreference.BALANCED,
+            deadline: block.timestamp + 7 days
+        });
+        vm.prank(customer);
+        vm.expectRevert(SettlementVault.ZeroIntentId.selector);
+        vault.createAndLockOrder(intent);
+    }
+
+    /// @notice One intent id can create exactly one order for its owner, never two.
+    function test_sameIntentCannotCreateTwoOrders() public {
+        bytes32 intentId = keccak256("shared-intent");
+        PaybloTypes.PayoutIntent memory intent = PaybloTypes.PayoutIntent({
+            intentId: intentId,
+            owner: customer,
+            recipientCommitment: keccak256("commitment"),
+            settlementAsset: address(token),
+            maxDebitUsdc: MAX_DEBIT,
+            maxFeeUsdc: MAX_FEE,
+            minInrPaise: MIN_INR,
+            riskPreference: PaybloTypes.RiskPreference.BALANCED,
+            deadline: block.timestamp + 7 days
+        });
+        vm.prank(customer);
+        vault.createAndLockOrder(intent);
+        assertTrue(vault.consumedIntent(customer, intentId));
+
+        vm.prank(customer);
+        vm.expectRevert(abi.encodeWithSelector(SettlementVault.IntentAlreadyConsumed.selector, customer, intentId));
+        vault.createAndLockOrder(intent);
+    }
+
+    /// @notice Creating an order emits the exact intent-to-order link, not a guess.
+    function test_createAndLockOrderEmitsIntentConsumed() public {
+        bytes32 intentId = keccak256("linked-intent");
+        PaybloTypes.PayoutIntent memory intent = PaybloTypes.PayoutIntent({
+            intentId: intentId,
+            owner: customer,
+            recipientCommitment: keccak256("commitment"),
+            settlementAsset: address(token),
+            maxDebitUsdc: MAX_DEBIT,
+            maxFeeUsdc: MAX_FEE,
+            minInrPaise: MIN_INR,
+            riskPreference: PaybloTypes.RiskPreference.BALANCED,
+            deadline: block.timestamp + 7 days
+        });
+        vm.recordLogs();
+        vm.prank(customer);
+        bytes32 orderId = vault.createAndLockOrder(intent);
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bytes32 wantTopic = keccak256("IntentConsumed(bytes32,bytes32)");
+        bool found = false;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics[0] == wantTopic) {
+                assertEq(logs[i].topics[1], intentId);
+                assertEq(logs[i].topics[2], orderId);
+                found = true;
+            }
+        }
+        assertTrue(found, "IntentConsumed was not emitted");
+    }
+
+    /// @notice Two different owners may use the same intent id value without colliding.
+    /// @dev Consumption is scoped per owner, matching the real intent ids our API issues,
+    ///      which are random per customer and never need cross-owner uniqueness.
+    function test_consumptionIsScopedPerOwnerNotGlobal() public {
+        address otherOwner = makeAddr("otherOwner");
+        token.mint(otherOwner, 10_000_000);
+        vm.prank(otherOwner);
+        token.approve(address(vault), type(uint256).max);
+        vm.prank(otherOwner);
+        vault.deposit(5_000_000);
+
+        bytes32 sharedIntentId = keccak256("reused-across-owners");
+        PaybloTypes.PayoutIntent memory first = PaybloTypes.PayoutIntent({
+            intentId: sharedIntentId,
+            owner: customer,
+            recipientCommitment: keccak256("commitment-a"),
+            settlementAsset: address(token),
+            maxDebitUsdc: MAX_DEBIT,
+            maxFeeUsdc: MAX_FEE,
+            minInrPaise: MIN_INR,
+            riskPreference: PaybloTypes.RiskPreference.BALANCED,
+            deadline: block.timestamp + 7 days
+        });
+        vm.prank(customer);
+        vault.createAndLockOrder(first);
+
+        PaybloTypes.PayoutIntent memory second = first;
+        second.owner = otherOwner;
+        second.recipientCommitment = keccak256("commitment-b");
+        vm.prank(otherOwner);
+        bytes32 otherOrderId = vault.createAndLockOrder(second);
+
+        assertTrue(vault.consumedIntent(customer, sharedIntentId));
+        assertTrue(vault.consumedIntent(otherOwner, sharedIntentId));
+        assertEq(vault.getOrder(otherOrderId).owner, otherOwner);
+    }
+
+    /// @notice One owner, one debit ceiling, two distinct intents and recipients: two
+    /// distinct orders. Proves intent binding does not collapse look-alike authorizations.
+    function test_sameOwnerAndAmountDifferentRecipientsCreateDistinctOrders() public {
+        PaybloTypes.PayoutIntent memory first = PaybloTypes.PayoutIntent({
+            intentId: keccak256("recipient-a-intent"),
+            owner: customer,
+            recipientCommitment: keccak256("recipient-a"),
+            settlementAsset: address(token),
+            maxDebitUsdc: MAX_DEBIT,
+            maxFeeUsdc: MAX_FEE,
+            minInrPaise: MIN_INR,
+            riskPreference: PaybloTypes.RiskPreference.BALANCED,
+            deadline: block.timestamp + 7 days
+        });
+        PaybloTypes.PayoutIntent memory second = PaybloTypes.PayoutIntent({
+            intentId: keccak256("recipient-b-intent"),
+            owner: customer,
+            recipientCommitment: keccak256("recipient-b"),
+            settlementAsset: address(token),
+            maxDebitUsdc: MAX_DEBIT,
+            maxFeeUsdc: MAX_FEE,
+            minInrPaise: MIN_INR,
+            riskPreference: PaybloTypes.RiskPreference.BALANCED,
+            deadline: block.timestamp + 7 days
+        });
+
+        vm.prank(customer);
+        bytes32 firstOrderId = vault.createAndLockOrder(first);
+        vm.prank(customer);
+        bytes32 secondOrderId = vault.createAndLockOrder(second);
+
+        assertTrue(firstOrderId != secondOrderId);
+        assertEq(vault.getOrder(firstOrderId).recipientCommitment, keccak256("recipient-a"));
+        assertEq(vault.getOrder(secondOrderId).recipientCommitment, keccak256("recipient-b"));
     }
 
     /// @notice The owner cannot withdraw a customer's available balance.

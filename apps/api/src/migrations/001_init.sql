@@ -56,7 +56,7 @@ CREATE TABLE intents (
   -- order_id. SettlementVault.createAndLockOrder derives the order id from a
   -- private nonce and returns it, so no order id exists when the customer has
   -- to supply this value. intent_id is one-to-one with the order, so the
-  -- binding is still unique. See the note in docs for the open question.
+  -- binding is still unique. See docs/PROTOCOL.md's recipient-commitment note.
   recipient_commitment bytes32_hex NOT NULL,
   -- AES-256-GCM over the normalized recipient identifier. Key lives in the
   -- environment, never in this table.

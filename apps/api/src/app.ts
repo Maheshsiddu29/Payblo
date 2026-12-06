@@ -1,12 +1,18 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type { Pool } from "pg";
+import type { Account, Chain, PublicClient, Transport, WalletClient } from "viem";
+import { type Address, assertSignatureShape, quoteFromJson } from "@payblo/shared";
 import { ProtocolError, amountToDecimalString } from "@payblo/shared";
 import { RateLimiter, authenticate } from "./auth.ts";
+import { peekCursor } from "./chain/observer.ts";
+import { sendVaultCall } from "./chain/relay.ts";
+import { buildAssignQuoteCall } from "./chain/vault.ts";
 import type { ApiCaller, PersistenceConfig } from "./config.ts";
 import { DatabaseError, checkSchemaCurrent } from "./db.ts";
 import { IdempotencyConflictError, type IntentRequest, createIntent } from "./intents.ts";
-import { countJobsByState } from "./jobs.ts";
-import { readOrderView } from "./orders.ts";
+import { JobKind, countJobsByState, enqueueJob } from "./jobs.ts";
+import { countUnresolvedObservations, readOrderView } from "./orders.ts";
+import { DuplicateQuoteError, recordQuote } from "./quotes.ts";
 
 export type HealthResponse = {
   status: "ok";
@@ -16,6 +22,24 @@ export type HealthResponse = {
 export type ApiDeps = {
   pool: Pool;
   config: PersistenceConfig;
+  /**
+   * Vault the chain observer is reading, for readiness reporting only.
+   * Absent when no vault is configured, exactly as openChain reports in
+   * server.ts.
+   */
+  chain?: { chainId: bigint; vaultAddress: Address };
+  /**
+   * What POST /quotes/assign needs to relay an assignment on chain: the
+   * coordinator-bound clients that send it and wait for the receipt, and the
+   * vault it targets. Absent exactly when EX04's payout settings are not
+   * configured.
+   */
+  payout?: {
+    walletClient: WalletClient<Transport, Chain | undefined, Account>;
+    publicClient: PublicClient;
+    chainId: bigint;
+    vaultAddress: Address;
+  };
 };
 
 /** A request body larger than this is rejected before it is parsed. */
@@ -63,6 +87,12 @@ function toErrorResponse(error: unknown): {
     return {
       statusCode: 409,
       body: { error: "IDEMPOTENCY_CONFLICT", message: error.message },
+    };
+  }
+  if (error instanceof DuplicateQuoteError) {
+    return {
+      statusCode: 409,
+      body: { error: "DUPLICATE_QUOTE", message: error.message },
     };
   }
   if (error instanceof DatabaseError) {
@@ -120,10 +150,14 @@ function admit(
  *
  * Inputs:
  *   options.logger - When true, Fastify writes request logs.
- *   options.deps - Pool and settings. When omitted, only GET /healthz and
- *   GET /readyz are registered and readiness reports that no database is
- *   configured. The persistent routes are not served at all, so they cannot
- *   answer with a fake success.
+ *   options.deps - Pool, settings, and optionally the vault being observed.
+ *   When omitted, only GET /healthz and GET /readyz are registered and
+ *   readiness reports that no database is configured. The persistent routes
+ *   are not served at all, so they cannot answer with a fake success. When
+ *   deps.chain is also given, a ready response includes the observer's last
+ *   scanned block and when it last advanced, alongside the count of logs
+ *   recorded to unresolved_observations, so a caller can see observer lag and
+ *   unresolved reconciliation work without querying the database directly.
  *
  * Returns:
  *   A Fastify instance with the routes its dependencies allow.
@@ -156,7 +190,25 @@ export function buildApp(
           pendingMigrations: schema.pendingMigrations,
         });
       }
-      return reply.code(200).send({ status: "ready", jobs: await countJobsByState(deps.pool) });
+      const unresolvedObservations = await countUnresolvedObservations(deps.pool);
+      const cursor =
+        deps.chain === undefined
+          ? null
+          : await peekCursor(deps.pool, deps.chain.chainId, deps.chain.vaultAddress);
+      return reply.code(200).send({
+        status: "ready",
+        jobs: await countJobsByState(deps.pool),
+        unresolvedObservations,
+        observer:
+          deps.chain === undefined
+            ? null
+            : {
+                chainId: deps.chain.chainId.toString(),
+                vaultAddress: deps.chain.vaultAddress,
+                lastScannedBlock: cursor === null ? null : cursor.lastScannedBlock.toString(),
+                lastAdvancedAt: cursor === null ? null : cursor.updatedAt.toISOString(),
+              },
+      });
     } catch {
       // The reason is deliberately generic. A probe must not publish the
       // database host or the driver's message.
@@ -208,6 +260,67 @@ export function buildApp(
         riskPreference: record.riskPreference,
         deadlineSeconds: amountToDecimalString(record.deadlineSeconds),
         replayed,
+      });
+    } catch (error) {
+      const mapped = toErrorResponse(error);
+      if (mapped.statusCode === 500) {
+        request.log.error(error);
+      }
+      return reply.code(mapped.statusCode).send(mapped.body);
+    }
+  });
+
+  app.post("/quotes/assign", async (request, reply) => {
+    const caller = admit(deps, limiter, request, reply);
+    if (caller === null) {
+      return reply;
+    }
+    if (deps.payout === undefined) {
+      return reply
+        .code(503)
+        .send({ error: "PAYOUT_NOT_CONFIGURED", message: "No coordinator key is configured" });
+    }
+
+    const body = request.body;
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      return reply
+        .code(400)
+        .send({ error: "INVALID_BODY", message: "A JSON object is required" });
+    }
+    const { quote: quoteJson, signature: signatureJson } = body as {
+      quote?: unknown;
+      signature?: unknown;
+    };
+    if (typeof signatureJson !== "string") {
+      return reply
+        .code(400)
+        .send({ error: "INVALID_BODY", message: "signature must be a string" });
+    }
+
+    try {
+      assertSignatureShape(signatureJson);
+      const signature = signatureJson as `0x${string}`;
+      const quote = quoteFromJson(quoteJson as Parameters<typeof quoteFromJson>[0]);
+      const domain = { chainId: deps.payout.chainId, verifyingContract: deps.payout.vaultAddress };
+
+      // buildAssignQuoteCall verifies the signature recovers to quote.settler
+      // before anything is sent, so a forged or mismatched signature never
+      // reaches the chain or the quotes table.
+      const call = await buildAssignQuoteCall(domain, quote, signature);
+      const sent = await sendVaultCall(deps.payout.walletClient, deps.payout.publicClient, call);
+      await recordQuote(deps.pool, domain, quote, signature);
+      const { jobId } = await enqueueJob(deps.pool, {
+        kind: JobKind.START_PAYOUT,
+        dedupeKey: `start-payout:${quote.orderId}:${quote.attempt}`,
+        orderId: quote.orderId,
+        attemptNumber: quote.attempt,
+      });
+
+      return reply.code(201).send({
+        orderId: quote.orderId,
+        attempt: amountToDecimalString(quote.attempt),
+        txHash: sent.txHash,
+        startPayoutJobId: jobId,
       });
     } catch (error) {
       const mapped = toErrorResponse(error);
