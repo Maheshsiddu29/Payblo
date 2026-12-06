@@ -1,0 +1,15 @@
+# Never send secrets or local state into an image build.
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+.git
+.vscode
+**/node_modules
+**/dist
+**/.next
+contracts
+docs
+research
+deployments

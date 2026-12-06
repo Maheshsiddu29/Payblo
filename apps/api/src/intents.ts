@@ -399,6 +399,10 @@ export async function createIntent(
       );
     }
 
+    // A savepoint, so a unique violation below rolls back only the insert.
+    // Without it the violation aborts the whole transaction and the lookup
+    // of the concurrent winner fails with "current transaction is aborted".
+    await client.query("SAVEPOINT insert_intent");
     try {
       await client.query(
         `INSERT INTO intents (
@@ -427,6 +431,7 @@ export async function createIntent(
         ],
       );
     } catch (error) {
+      await client.query("ROLLBACK TO SAVEPOINT insert_intent");
       if (isUniqueViolation(error, "intents_owner_idempotency_key")) {
         // A concurrent request inserted first. Return that row so both callers
         // see one intent instead of two authorizations.

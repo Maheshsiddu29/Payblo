@@ -4,6 +4,8 @@ import type { Account, Chain, PublicClient, Transport, WalletClient } from "viem
 import {
   AttestationStatus,
   OrderState,
+  ProtocolCode,
+  ProtocolError,
   ProviderStatus,
   type Address,
   type Bytes32,
@@ -12,6 +14,7 @@ import {
   parseBytes32,
 } from "@payblo/shared";
 import { signAttestation } from "./attestor.ts";
+import { type HcsTransport, publishPendingReceipts } from "./chain/hcs.ts";
 import { observeRange } from "./chain/observer.ts";
 import { sendVaultCall } from "./chain/relay.ts";
 import {
@@ -19,6 +22,7 @@ import {
   buildMarkReconcilingCall,
   buildReleaseAfterSuccessCall,
   buildRecordTerminalFailureCall,
+  readOrder,
 } from "./chain/vault.ts";
 import type { ChainConfig } from "./config.ts";
 import { openRecipient } from "./intents.ts";
@@ -28,7 +32,11 @@ import {
   readOrderForPayout,
   recordProviderEvent,
 } from "./orders.ts";
-import type { CashfreeClient } from "./providers/cashfree.ts";
+import {
+  type CashfreeClient,
+  providerRefHashFor,
+  transferIdFor,
+} from "./providers/cashfree.ts";
 import { readQuote } from "./quotes.ts";
 import type { HandlerContext, JobHandler } from "./worker.ts";
 
@@ -110,37 +118,42 @@ export type PayoutDeps = {
 };
 
 /**
- * keccak256 of a payout provider's own event or transfer id, as the
- * providerRefHash that binds an attempt to it on chain.
+ * keccak256 of a provider-side string, as the payload digest recorded with a
+ * provider event.
  *
- * Never hash a recipient identifier with this: providerRefHash is public
- * (it is an event argument and a column), and a UPI id must never be
- * derivable from anything the chain or the database holds.
+ * Only for evidence digests. The on-chain providerRefHash comes from
+ * providerRefHashFor, which follows docs/PROTOCOL.md. Never hash a recipient
+ * identifier with this.
  *
  * Inputs:
- *   value - Provider-supplied id, e.g. Cashfree's cf_transfer_id.
+ *   value - Provider-supplied text, e.g. an event id and status.
  *
  * Returns:
  *   The 32-byte digest.
  *
  * Errors: None.
  */
-function hashProviderEventId(value: string): Bytes32 {
+function digestOf(value: string): Bytes32 {
   return parseBytes32(keccak256(toBytes(value)) as Bytes32);
 }
 
 /**
- * Builds the handler that starts one attempt's payout with Cashfree.
+ * Builds the handler that starts one attempt's payout.
  *
- * beginEffect is called only once the order, its quote and the recipient
- * are all known good, and right before initiateTransfer: that call is the
- * one thing here that cannot be safely repeated. The on-chain relay after
- * it is not re-guarded the same way, because a retried markPaymentInitiated
- * for an order no longer in ASSIGNED simply reverts; Cashfree has no such
- * guard from this side.
+ * Order of effects, per the tracker's EX04 acceptance: the provider
+ * reference is derived from a stable transfer id, bound on chain with
+ * markPaymentInitiated, and read back from the vault before Cashfree is
+ * called at all. So a payout can never be submitted for an order the chain
+ * has not moved to PAYING under that exact reference, and a crash at any
+ * point leaves either nothing submitted or a reference RECONCILE_ATTEMPT
+ * can query by the same transfer id.
+ *
+ * beginEffect comes before the on-chain bind: from there on, a retry could
+ * reach Cashfree, so the job must be quarantined rather than resent if it
+ * fails.
  *
  * Inputs:
- *   deps - Coordinator account, chain and Cashfree settings.
+ *   deps - Coordinator clients, chain and payout provider.
  *
  * Returns:
  *   A handler for the START_PAYOUT kind.
@@ -162,7 +175,9 @@ export function makeStartPayoutHandler(deps: PayoutDeps): JobHandler {
    * Errors:
    *   Error - If the job was enqueued without an order and attempt, names
    *   an order that does not exist, or has no recorded quote.
-   *   ProtocolError INVALID_POLICY - If markPaymentInitiated reverted.
+   *   ProtocolError INVALID_POLICY - If markPaymentInitiated reverted, or
+   *   the vault does not show the order PAYING under the bound reference.
+   *   ProviderError - If Cashfree could not be reached or answered oddly.
    */
   return async function startPayout(job: Job, context: HandlerContext): Promise<void> {
     if (job.orderId === null || job.attemptNumber === null) {
@@ -173,10 +188,9 @@ export function makeStartPayoutHandler(deps: PayoutDeps): JobHandler {
       throw new Error(`START_PAYOUT job ${job.jobId} names an order that does not exist`);
     }
     if (order.state !== OrderState.ASSIGNED || order.settlerAddress === null) {
-      // Already moved on by an earlier, successful run of this same job
-      // (effect started, but completion was lost before the worker could
-      // record it), or the order left ASSIGNED some other way. Either way,
-      // calling Cashfree again from here could pay twice.
+      // Already moved on by an earlier run of this same job, or the order
+      // left ASSIGNED some other way. Either way, calling Cashfree again
+      // from here could pay twice.
       return;
     }
     const quote = await readQuote(context.pool, job.orderId, job.attemptNumber);
@@ -187,30 +201,42 @@ export function makeStartPayoutHandler(deps: PayoutDeps): JobHandler {
     }
 
     const recipientVpa = openRecipient(context.config.recipientKey, order.sealedRecipient);
+    const provider = deps.cashfreeClient.provider;
+    const transferId = transferIdFor(order.orderId, job.attemptNumber);
+    const providerRefHash = providerRefHashFor(provider, transferId);
 
     const started = await context.beginEffect();
     if (!started) return;
-
-    const transferId = `${order.orderId}:${job.attemptNumber.toString()}`;
-    const { providerEventId } = await deps.cashfreeClient.initiateTransfer({
-      transferId,
-      amountInrPaise: quote.amountInrPaise,
-      recipientVpa,
-    });
-    const providerRefHash = hashProviderEventId(providerEventId);
 
     await sendVaultCall(
       deps.walletClient,
       deps.publicClient,
       buildMarkPaymentInitiatedCall(deps.vaultAddress, order.orderId, job.attemptNumber, providerRefHash),
     );
+    const onChain = await readOrder(deps.publicClient, deps.vaultAddress, order.orderId);
+    if (
+      onChain.state !== OrderState.PAYING ||
+      onChain.attempt !== job.attemptNumber ||
+      parseBytes32(onChain.providerRefHash) !== providerRefHash
+    ) {
+      throw new ProtocolError(
+        ProtocolCode.INVALID_POLICY,
+        `Order ${order.orderId} is not PAYING under the bound reference; no payout was submitted`,
+      );
+    }
+
+    const { providerEventId } = await deps.cashfreeClient.initiateTransfer({
+      transferId,
+      amountInrPaise: quote.amountInrPaise,
+      recipientVpa,
+    });
 
     await recordProviderEvent(context.pool, {
-      provider: "cashfree",
+      provider,
       providerEventId,
       providerRefHash,
       providerStatus: ProviderStatus.INITIATED,
-      payloadDigest: hashProviderEventId(`${providerEventId}:INITIATED`),
+      payloadDigest: digestOf(`${providerEventId}:INITIATED`),
     });
 
     await enqueueJob(context.pool, {
@@ -223,20 +249,22 @@ export function makeStartPayoutHandler(deps: PayoutDeps): JobHandler {
 }
 
 /**
- * Builds the handler that checks one attempt's Cashfree status and, once
+ * Builds the handler that checks one attempt's provider status and, once
  * resolved, self-attests and relays the result.
  *
  * Runs once per claim and always completes: "still pending" is not a
  * failure, so it is never thrown (per worker.ts's own contract, a thrown
  * error is a failure the worker decides the retry for, which is the wrong
- * outcome for an attempt that simply has not resolved yet). The next tick's
- * job checks again. beginEffect is called only once the result resolves,
- * right before signing and relaying the attestation: that is the one
- * irreversible step here, since a released or recorded order cannot be
- * attested again.
+ * outcome for an attempt that simply has not resolved yet). PENDING and
+ * UNKNOWN are both nonterminal: the order stays locked and the next tick
+ * checks again. Only a status this handler read itself from the provider
+ * is ever attested; a webhook's claim only triggers this read.
+ *
+ * beginEffect is called only once the result resolves, right before
+ * relaying: a released or recorded order cannot be attested again.
  *
  * Inputs:
- *   deps - Coordinator and attestor keys, chain and Cashfree settings.
+ *   deps - Coordinator clients, attestor key, chain and payout provider.
  *
  * Returns:
  *   A handler for the RECONCILE_ATTEMPT kind.
@@ -259,6 +287,7 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
    *   ProtocolError - If relaying markReconciling, releaseAfterSuccess or
    *   recordTerminalFailure reverted, or the attestation signature did not
    *   recover to the configured attestor.
+   *   ProviderError - If the provider could not be reached or answered oddly.
    */
   return async function reconcileAttempt(job: Job, context: HandlerContext): Promise<void> {
     if (job.orderId === null || job.attemptNumber === null) {
@@ -272,7 +301,7 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
     }
     if (order.state !== OrderState.PAYING && order.state !== OrderState.RECONCILING) {
       // Resolved by an earlier run, or moved on some other way (reopened,
-      // cancelled). Checking Cashfree again has no order left to act on.
+      // cancelled). Checking the provider again has no order left to act on.
       return;
     }
     const quote = await readQuote(context.pool, job.orderId, job.attemptNumber);
@@ -282,16 +311,18 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
       );
     }
 
-    const transferId = `${order.orderId}:${job.attemptNumber.toString()}`;
+    const provider = deps.cashfreeClient.provider;
+    const transferId = transferIdFor(order.orderId, job.attemptNumber);
+    const providerRefHash = providerRefHashFor(provider, transferId);
     const status = await deps.cashfreeClient.getTransferStatus(transferId);
 
-    if (status.status === ProviderStatus.PENDING) {
+    if (status.status === ProviderStatus.PENDING || status.status === ProviderStatus.UNKNOWN) {
       await recordProviderEvent(context.pool, {
-        provider: "cashfree",
+        provider,
         providerEventId: status.providerEventId,
-        providerRefHash: hashProviderEventId(status.providerEventId),
-        providerStatus: ProviderStatus.PENDING,
-        payloadDigest: hashProviderEventId(`${status.providerEventId}:PENDING`),
+        providerRefHash,
+        providerStatus: status.status,
+        payloadDigest: digestOf(`${status.providerEventId}:${status.status}`),
       });
       return;
     }
@@ -318,7 +349,6 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
       status.status === ProviderStatus.SUCCESS
         ? AttestationStatus.SUCCESS
         : AttestationStatus.FINAL_FAILURE;
-    const providerRefHash = hashProviderEventId(status.providerEventId);
     const attestation: PayoutAttestation = {
       orderId: order.orderId,
       attempt: job.attemptNumber,
@@ -340,15 +370,46 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
     await sendVaultCall(deps.walletClient, deps.publicClient, call);
 
     await recordProviderEvent(context.pool, {
-      provider: "cashfree",
+      provider,
       providerEventId: status.providerEventId,
       providerRefHash,
-      providerStatus:
-        attestationStatus === AttestationStatus.SUCCESS
-          ? ProviderStatus.SUCCESS
-          : ProviderStatus.FINAL_FAILURE,
-      payloadDigest: hashProviderEventId(`${status.providerEventId}:${attestationStatus}`),
+      providerStatus: status.status,
+      payloadDigest: digestOf(`${status.providerEventId}:${attestationStatus}`),
     });
+  };
+}
+
+/**
+ * Builds the handler that publishes pending outbox receipts to HCS.
+ *
+ * Like observing, this deliberately does not call beginEffect. A publish
+ * moves no money and changes nothing a retry could double: a resent
+ * message carries its receipt id, so a reader drops the duplicate. Marking
+ * it as an effect would quarantine a job that is safe to retry.
+ *
+ * Inputs:
+ *   transport - HCS transport for the configured testnet topic.
+ *
+ * Returns:
+ *   A handler for the PUBLISH_RECEIPT kind.
+ *
+ * Errors: None.
+ */
+export function makePublishReceiptHandler(transport: HcsTransport): JobHandler {
+  /**
+   * Inputs:
+   *   _job - The claimed job. Its payload is not used: what to publish
+   *   comes from the outbox, not the job.
+   *   context - Worker context, for the pool.
+   *
+   * Returns: nothing.
+   *
+   * Errors:
+   *   DatabaseError - If claiming or recording an outbox row fails. A failed
+   *   submit is recorded on its row instead, not thrown.
+   */
+  return async function publishReceipt(_job: Job, context: HandlerContext): Promise<void> {
+    await publishPendingReceipts(context.pool, transport);
   };
 }
 
@@ -360,12 +421,10 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
  * honest outcome: pretending a job succeeded because nothing could run it would
  * mark a payout done that never happened.
  *
- * PUBLISH_RECEIPT stays unregistered until a Hedera topic and a funded
- * account exist to submit to.
- *
  * Inputs:
  *   chain - Chain dependencies, or null when no vault is configured.
  *   payout - Payout dependencies, or null when EX04 is not configured.
+ *   hcs - HCS transport, or null when no operator and topic are configured.
  *
  * Returns:
  *   Handler per job kind, possibly empty.
@@ -376,6 +435,7 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
 export function buildHandlers(
   chain: ChainDeps | null,
   payout: PayoutDeps | null = null,
+  hcs: HcsTransport | null = null,
 ): Readonly<Record<string, JobHandler>> {
   const handlers: Record<string, JobHandler> = {};
   if (chain !== null) {
@@ -384,6 +444,9 @@ export function buildHandlers(
   if (payout !== null) {
     handlers.START_PAYOUT = makeStartPayoutHandler(payout);
     handlers.RECONCILE_ATTEMPT = makeReconcileAttemptHandler(payout);
+  }
+  if (hcs !== null) {
+    handlers.PUBLISH_RECEIPT = makePublishReceiptHandler(hcs);
   }
   return handlers;
 }
@@ -480,4 +543,34 @@ export async function enqueueReconciliationTick(
     if (created) enqueued += 1;
   }
   return { enqueued };
+}
+
+/** How often a publish job is queued, in milliseconds. */
+export const PUBLISH_INTERVAL_MS = 5_000;
+
+/**
+ * Queues one PUBLISH_RECEIPT job for the current interval, if none is queued
+ * yet. Same scheduling as enqueueObservation: the dedupe key carries the
+ * interval, so repeats from two processes or a restart collapse to one job.
+ *
+ * Inputs:
+ *   pool - Database pool.
+ *   nowMs - Current unix milliseconds.
+ *
+ * Returns:
+ *   created - False when this interval's job was already queued.
+ *
+ * Errors:
+ *   None specific. A driver failure propagates unchanged.
+ */
+export async function enqueuePublish(
+  pool: Pool,
+  nowMs: number,
+): Promise<{ jobId: string; created: boolean }> {
+  const bucket = Math.floor(nowMs / PUBLISH_INTERVAL_MS);
+  return enqueueJob(pool, {
+    kind: JobKind.PUBLISH_RECEIPT,
+    dedupeKey: `publish:${bucket}`,
+    maxAttempts: 3,
+  });
 }
