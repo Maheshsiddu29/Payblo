@@ -10,7 +10,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.ts",
     "test:e2e": "node --test --test-concurrency=1 test/e2e/*.test.ts",
-    "swap": "node src/dex/swap-cli.ts"
+    "swap": "node src/dex/swap-cli.ts",
+    "hcs:create-topic": "node --env-file=../../.env src/chain/create-hcs-topic.ts",
+    "settler:register": "node --env-file=../../.env src/chain/register-settler.ts",
+    "manifest": "node --env-file=../../.env src/chain/write-manifest.ts"
   },
   "dependencies": {
     "@hashgraph/sdk": "2.81.0",

@@ -111,13 +111,15 @@ deploy-hedera-dry: ## Simulate the Hedera testnet deployment. Sends no transacti
 		--rpc-url $(HEDERA_TESTNET_RPC_URL) --sender $$VAULT_OWNER
 
 deploy-hedera-broadcast: verify-settlement-token ## Broadcast the Hedera testnet deployment. Prompts for the key.
-	@# The only target that sends a transaction. --interactive prompts for the
+	@# The only target that sends a transaction. --interactives 1 prompts for the
 	@# deploying key, so it never enters the environment, the shell history, or
-	@# the process arguments.
+	@# the process arguments. --slow sends each transaction only after the
+	@# previous one is confirmed: the Hedera relay does not queue a transaction
+	@# whose nonce is ahead, so without it only the first deployment lands.
 	cd $(CONTRACTS) && SETTLEMENT_TOKEN=$(HEDERA_USDC) ALLOW_UNVERIFIABLE_TOKEN=true \
 		forge script script/Deploy.s.sol:Deploy \
 		--rpc-url $(HEDERA_TESTNET_RPC_URL) --sender $$VAULT_OWNER \
-		--broadcast --interactive 1
+		--broadcast --slow --interactives 1
 
 clean: ## Remove build output (dist, .next, Foundry out and cache).
 	rm -rf apps/api/dist packages/shared/dist apps/web/.next
