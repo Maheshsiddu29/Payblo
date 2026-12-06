@@ -242,22 +242,28 @@ export function normalizeRecipient(recipient: string): string {
 }
 
 /**
- * Binds a recipient to an order without putting the identifier on chain.
+ * Binds a recipient to an intent without putting the identifier on chain.
+ *
+ * Bound to intentId rather than an order id: the vault derives the order id from a
+ * private nonce and returns it only once the order already exists, so no order id is
+ * available yet when the customer has to supply this value. intentId is one-to-one with
+ * the order SettlementVault.createAndLockOrder consumes it into, so the binding is still
+ * unique.
  *
  * Inputs:
- *   orderId - Order the commitment belongs to.
+ *   intentId - Intent the commitment belongs to.
  *   recipient - Raw recipient identifier. It is normalized and then discarded.
  *   salt - 32 cryptographically random bytes. Zero is rejected. The salt stays off chain.
  *
  * Returns:
- *   keccak256 of the domain, order id, recipient hash, and salt.
+ *   keccak256 of the domain, intent id, recipient hash, and salt.
  *
  * Errors:
- *   ProtocolError INVALID_ADDRESS - If orderId or salt is not 32 bytes.
+ *   ProtocolError INVALID_ADDRESS - If intentId or salt is not 32 bytes.
  *   ProtocolError INVALID_POLICY - If the salt is zero or the recipient is empty.
  */
-export function recipientCommitment(orderId: string, recipient: string, salt: string): Bytes32 {
-  const parsedOrderId = parseBytes32(orderId);
+export function recipientCommitment(intentId: string, recipient: string, salt: string): Bytes32 {
+  const parsedIntentId = parseBytes32(intentId);
   const parsedSalt = parseBytes32(salt);
   if (parsedSalt === `0x${"00".repeat(32)}`) {
     throw new ProtocolError(ProtocolCode.INVALID_POLICY, "Recipient salt must be non-zero");
@@ -268,7 +274,7 @@ export function recipientCommitment(orderId: string, recipient: string, salt: st
       [{ type: "bytes32" }, { type: "bytes32" }, { type: "bytes32" }, { type: "bytes32" }],
       [
         keccak256(toBytes(RECIPIENT_DOMAIN)),
-        parsedOrderId,
+        parsedIntentId,
         keccak256(toBytes(normalized)),
         parsedSalt,
       ],

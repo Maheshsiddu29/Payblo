@@ -21,7 +21,14 @@ import {
   recoverExpiredLeases,
   resolveReconciliation,
 } from "../src/jobs.ts";
-import { DuplicateAttemptError, applyChainObservation, recordAttempt } from "../src/orders.ts";
+import {
+  DuplicateAttemptError,
+  OrderIdentityMismatchError,
+  applyChainObservation,
+  recordAttempt,
+  recordUnresolvedObservation,
+} from "../src/orders.ts";
+import { readCursor } from "../src/chain/observer.ts";
 import { runOnce } from "../src/worker.ts";
 import type { JobHandler } from "../src/worker.ts";
 
@@ -127,6 +134,9 @@ async function createIntentWithOrder(
       chainId: 296n,
       txHash: hex32(),
       logIndex: 0,
+      blockNumber: 1n,
+      blockHash: hex32(),
+      txIndex: 0,
       kind: "OrderCreated",
       orderId,
       intentId: record.intentId,
@@ -138,6 +148,10 @@ async function createIntentWithOrder(
       providerRefHash: null,
       providerStatus: ProviderStatus.NONE,
       terminalFailureVerified: false,
+      setsAttempt: true,
+      setsSettler: true,
+      setsProviderRefHash: true,
+      recordsAttempt: false,
     }),
   );
   return { intentId: record.intentId, orderId };
@@ -163,6 +177,25 @@ async function expireLease(jobId: string): Promise<void> {
   );
 }
 
+
+/**
+ * Returns the claim token of a job a test has just claimed.
+ *
+ * Inputs:
+ *   job - A job returned by claimJob or readJob while CLAIMED, or null.
+ *
+ * Returns:
+ *   The claim token.
+ *
+ * Errors:
+ *   AssertionError - If there is no job or it carries no token.
+ */
+function tokenOf(job: { claimToken: string | null } | null | undefined): string {
+  assert.ok(job !== null && job !== undefined, "expected a job");
+  assert.ok(job.claimToken !== null, "a claimed job must carry its claim token");
+  return job.claimToken;
+}
+
 describe("persistence", { skip }, () => {
   before(async () => {
     schema = `payblo_test_${randomBytes(6).toString("hex")}`;
@@ -172,7 +205,12 @@ describe("persistence", { skip }, () => {
 
     pool = createPool(TEST_DATABASE_URL, 10, schema);
     const applied = await runMigrations(pool);
-    assert.deepEqual(applied, ["001_init.sql"]);
+    assert.deepEqual(applied, [
+      "001_init.sql",
+      "002_chain_cursor.sql",
+      "003_claim_fencing.sql",
+      "004_monotonic_projection.sql",
+    ]);
     config = testConfig();
   });
 
@@ -363,6 +401,9 @@ describe("persistence", { skip }, () => {
       chainId: 296n,
       txHash,
       logIndex: 3,
+      blockNumber: 2n,
+      blockHash: hex32(),
+      txIndex: 0,
       kind: "QuoteAssigned",
       orderId,
       intentId,
@@ -374,6 +415,10 @@ describe("persistence", { skip }, () => {
       providerRefHash: null,
       providerStatus: ProviderStatus.NONE,
       terminalFailureVerified: false,
+      setsAttempt: true,
+      setsSettler: true,
+      setsProviderRefHash: true,
+      recordsAttempt: true,
     } as const;
 
     const first = await withTransaction(pool, (client) =>
@@ -399,6 +444,261 @@ describe("persistence", { skip }, () => {
     );
     assert.equal(order.rows[0]?.state, "ASSIGNED");
     assert.equal(order.rows[0]?.attempt, "1");
+  });
+
+  it("rejects a stale observation instead of moving the projection backward", async () => {
+    const { intentId, orderId } = await createIntentWithOrder();
+
+    await withTransaction(pool, (client) =>
+      applyChainObservation(client, {
+        chainId: 296n,
+        txHash: hex32(),
+        logIndex: 0,
+        blockNumber: 5n,
+        blockHash: hex32(),
+        txIndex: 0,
+        kind: "QuoteAssigned",
+        orderId,
+        intentId,
+        ownerAddress: OWNER,
+        vaultAddress: VAULT,
+        state: OrderState.ASSIGNED,
+        attempt: 1n,
+        settlerAddress: SETTLER,
+        providerRefHash: null,
+        providerStatus: ProviderStatus.NONE,
+        terminalFailureVerified: false,
+        setsAttempt: true,
+        setsSettler: true,
+        setsProviderRefHash: true,
+        recordsAttempt: true,
+      }),
+    );
+
+    // A log from block 2, earlier than the block 5 state already applied: a
+    // reorg replaying history, or a batch processed out of order, not a new
+    // effect. Reported as a fresh log (a different transaction hash), so the
+    // receipt insert itself does not reject it; only the order update must.
+    const stale = await withTransaction(pool, (client) =>
+      applyChainObservation(client, {
+        chainId: 296n,
+        txHash: hex32(),
+        logIndex: 0,
+        blockNumber: 2n,
+        blockHash: hex32(),
+        txIndex: 0,
+        kind: "AssignmentInvalidated",
+        orderId,
+        intentId,
+        ownerAddress: OWNER,
+        vaultAddress: VAULT,
+        state: OrderState.LOCKED,
+        attempt: 1n,
+        settlerAddress: null,
+        providerRefHash: null,
+        providerStatus: ProviderStatus.NONE,
+        terminalFailureVerified: false,
+        setsAttempt: false,
+        setsSettler: true,
+        setsProviderRefHash: false,
+        recordsAttempt: false,
+      }),
+    );
+    assert.equal(stale.applied, false);
+
+    const order = await pool.query<{ state: string; settler_address: string }>(
+      "SELECT state, settler_address FROM orders WHERE order_id = $1",
+      [orderId],
+    );
+    // The block 5 state survives untouched; the stale log never moved it
+    // back to LOCKED or cleared its settler.
+    assert.equal(order.rows[0]?.state, "ASSIGNED");
+    assert.equal(order.rows[0]?.settler_address, SETTLER);
+  });
+
+  it("preserves the settler through PaymentInitiated instead of erasing it", async () => {
+    const { intentId, orderId } = await createIntentWithOrder();
+
+    await withTransaction(pool, (client) =>
+      applyChainObservation(client, {
+        chainId: 296n,
+        txHash: hex32(),
+        logIndex: 0,
+        blockNumber: 2n,
+        blockHash: hex32(),
+        txIndex: 0,
+        kind: "QuoteAssigned",
+        orderId,
+        intentId,
+        ownerAddress: OWNER,
+        vaultAddress: VAULT,
+        state: OrderState.ASSIGNED,
+        attempt: 1n,
+        settlerAddress: SETTLER,
+        providerRefHash: null,
+        providerStatus: ProviderStatus.NONE,
+        terminalFailureVerified: false,
+        setsAttempt: true,
+        setsSettler: true,
+        setsProviderRefHash: true,
+        recordsAttempt: true,
+      }),
+    );
+
+    const providerRefHash = hex32();
+    // PaymentInitiated's own ABI names no settler; this is the bug the
+    // remediation closed: a blind update would have set settler_address to
+    // null here.
+    await withTransaction(pool, (client) =>
+      applyChainObservation(client, {
+        chainId: 296n,
+        txHash: hex32(),
+        logIndex: 0,
+        blockNumber: 3n,
+        blockHash: hex32(),
+        txIndex: 0,
+        kind: "PaymentInitiated",
+        orderId,
+        intentId,
+        ownerAddress: OWNER,
+        vaultAddress: VAULT,
+        state: OrderState.PAYING,
+        attempt: 1n,
+        settlerAddress: null,
+        providerRefHash,
+        providerStatus: ProviderStatus.INITIATED,
+        terminalFailureVerified: false,
+        setsAttempt: true,
+        setsSettler: false,
+        setsProviderRefHash: true,
+        recordsAttempt: true,
+      }),
+    );
+
+    const order = await pool.query<{ state: string; settler_address: string }>(
+      "SELECT state, settler_address FROM orders WHERE order_id = $1",
+      [orderId],
+    );
+    assert.equal(order.rows[0]?.state, "PAYING");
+    assert.equal(order.rows[0]?.settler_address, SETTLER);
+
+    // The attempt row carries the provider reference PaymentInitiated bound,
+    // and the settler QuoteAssigned bound, atomically with the projection.
+    const attempt = await pool.query<{ settler_address: string; provider_ref_hash: string }>(
+      "SELECT settler_address, provider_ref_hash FROM attempts WHERE order_id = $1 AND attempt_number = 1",
+      [orderId],
+    );
+    assert.equal(attempt.rows[0]?.settler_address, SETTLER);
+    assert.equal(attempt.rows[0]?.provider_ref_hash, providerRefHash);
+  });
+
+  it("preserves the attempt number through OrderCancelled instead of resetting it to zero", async () => {
+    const { intentId, orderId } = await createIntentWithOrder();
+
+    await withTransaction(pool, (client) =>
+      applyChainObservation(client, {
+        chainId: 296n,
+        txHash: hex32(),
+        logIndex: 0,
+        blockNumber: 2n,
+        blockHash: hex32(),
+        txIndex: 0,
+        kind: "QuoteAssigned",
+        orderId,
+        intentId,
+        ownerAddress: OWNER,
+        vaultAddress: VAULT,
+        state: OrderState.ASSIGNED,
+        attempt: 1n,
+        settlerAddress: SETTLER,
+        providerRefHash: null,
+        providerStatus: ProviderStatus.NONE,
+        terminalFailureVerified: false,
+        setsAttempt: true,
+        setsSettler: true,
+        setsProviderRefHash: true,
+        recordsAttempt: true,
+      }),
+    );
+
+    // OrderCancelled's own ABI names no attempt at all; a blind update would
+    // have reset it to zero.
+    await withTransaction(pool, (client) =>
+      applyChainObservation(client, {
+        chainId: 296n,
+        txHash: hex32(),
+        logIndex: 0,
+        blockNumber: 3n,
+        blockHash: hex32(),
+        txIndex: 0,
+        kind: "OrderCancelled",
+        orderId,
+        intentId,
+        ownerAddress: OWNER,
+        vaultAddress: VAULT,
+        state: OrderState.CANCELLED,
+        attempt: 0n,
+        settlerAddress: null,
+        providerRefHash: null,
+        providerStatus: ProviderStatus.NONE,
+        terminalFailureVerified: false,
+        setsAttempt: false,
+        setsSettler: false,
+        setsProviderRefHash: false,
+        recordsAttempt: false,
+      }),
+    );
+
+    const order = await pool.query<{ state: string; attempt: string }>(
+      "SELECT state, attempt::text AS attempt FROM orders WHERE order_id = $1",
+      [orderId],
+    );
+    assert.equal(order.rows[0]?.state, "CANCELLED");
+    assert.equal(order.rows[0]?.attempt, "1");
+  });
+
+  it("refuses an observation whose owner, intent, chain or vault disagrees with what is recorded", async () => {
+    const { intentId, orderId } = await createIntentWithOrder();
+    const otherIntent = await createIntentWithOrder({ ownerId: "other", ownerAddress: OTHER_OWNER });
+
+    await assert.rejects(
+      () =>
+        withTransaction(pool, (client) =>
+          applyChainObservation(client, {
+            chainId: 296n,
+            txHash: hex32(),
+            logIndex: 0,
+            blockNumber: 2n,
+            blockHash: hex32(),
+            txIndex: 0,
+            kind: "QuoteAssigned",
+            orderId,
+            // Same order id, but the intent a second, unrelated order
+            // belongs to: must never silently relink an existing order.
+            intentId: otherIntent.intentId,
+            ownerAddress: OWNER,
+            vaultAddress: VAULT,
+            state: OrderState.ASSIGNED,
+            attempt: 1n,
+            settlerAddress: SETTLER,
+            providerRefHash: null,
+            providerStatus: ProviderStatus.NONE,
+            terminalFailureVerified: false,
+            setsAttempt: true,
+            setsSettler: true,
+            setsProviderRefHash: true,
+            recordsAttempt: true,
+          }),
+        ),
+      OrderIdentityMismatchError,
+    );
+
+    const order = await pool.query<{ intent_id: string; state: string }>(
+      "SELECT intent_id, state FROM orders WHERE order_id = $1",
+      [orderId],
+    );
+    assert.equal(order.rows[0]?.intent_id, intentId);
+    assert.equal(order.rows[0]?.state, "LOCKED");
   });
 
   it("queues one job per dedupe key", async () => {
@@ -451,8 +751,8 @@ describe("persistence", { skip }, () => {
     const dedupeKey = `started:${randomBytes(6).toString("hex")}`;
     const { jobId } = await enqueueJob(pool, { kind: "START_PAYOUT", dedupeKey });
 
-    await claimJob(pool, "worker-that-died", 30);
-    assert.equal(await markEffectStarted(pool, jobId), true);
+    const died = await claimJob(pool, "worker-that-died", 30);
+    assert.equal(await markEffectStarted(pool, jobId, tokenOf(died)), true);
     await expireLease(jobId);
 
     const recovered = await recoverExpiredLeases(pool);
@@ -476,7 +776,8 @@ describe("persistence", { skip }, () => {
     const dedupeKey = `reconcile:${randomBytes(6).toString("hex")}`;
     const { jobId } = await enqueueJob(pool, { kind: "START_PAYOUT", dedupeKey });
     await claimJob(pool, "worker-a", 30);
-    await markEffectStarted(pool, jobId);
+    const held = await readJob(pool, jobId);
+    await markEffectStarted(pool, jobId, tokenOf(held));
     await expireLease(jobId);
     await recoverExpiredLeases(pool);
 
@@ -502,7 +803,7 @@ describe("persistence", { skip }, () => {
     });
 
     await claimJob(pool, "worker-a", 30);
-    assert.equal(await failJob(pool, jobId, "read timed out"), JobState.PENDING);
+    assert.equal(await failJob(pool, jobId, tokenOf(await readJob(pool, jobId)), "read timed out"), JobState.PENDING);
 
     const job = await readJob(pool, jobId);
     assert.equal(job?.attemptsMade, 1);
@@ -518,7 +819,7 @@ describe("persistence", { skip }, () => {
     });
 
     await claimJob(pool, "worker-a", 30);
-    assert.equal(await failJob(pool, jobId, "still failing"), JobState.FAILED);
+    assert.equal(await failJob(pool, jobId, tokenOf(await readJob(pool, jobId)), "still failing"), JobState.FAILED);
     assert.equal((await readJob(pool, jobId))?.state, JobState.FAILED);
   });
 
@@ -530,10 +831,10 @@ describe("persistence", { skip }, () => {
       maxAttempts: 5,
     });
 
-    await claimJob(pool, "worker-a", 30);
-    await markEffectStarted(pool, jobId);
+    const claimed = await claimJob(pool, "worker-a", 30);
+    await markEffectStarted(pool, jobId, tokenOf(claimed));
     assert.equal(
-      await failJob(pool, jobId, "provider connection dropped"),
+      await failJob(pool, jobId, tokenOf(claimed), "provider connection dropped"),
       JobState.NEEDS_RECONCILIATION,
     );
   });
@@ -573,6 +874,36 @@ describe("persistence", { skip }, () => {
       assert.equal(ready.statusCode, 200);
       assert.equal(ready.json().status, "ready");
       assert.equal(typeof ready.json().jobs, "object");
+      assert.equal(typeof ready.json().unresolvedObservations, "number");
+      assert.equal(ready.json().observer, null);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("reports observer lag and unresolved reconciliation work once a vault is configured", async () => {
+    const chainId = 296n;
+    const vaultAddress = `0x${"e1".repeat(20)}` as Address;
+    await recordUnresolvedObservation(pool, {
+      chainId,
+      txHash: `0x${randomBytes(32).toString("hex")}` as Bytes32,
+      logIndex: 0,
+      kind: "OrderCreated",
+      orderId: null,
+      reason: "No IntentConsumed log in this range named this order",
+    });
+    await withTransaction(pool, (tx) => readCursor(tx, chainId, vaultAddress, 10n));
+
+    const app = buildApp({ deps: { pool, config, chain: { chainId, vaultAddress } } });
+    try {
+      const before = await app.inject({ method: "GET", url: "/readyz" });
+      const body = before.json();
+      assert.equal(body.status, "ready");
+      assert.ok(body.unresolvedObservations >= 1);
+      assert.equal(body.observer.chainId, chainId.toString());
+      assert.equal(body.observer.vaultAddress, vaultAddress);
+      assert.equal(body.observer.lastScannedBlock, "9");
+      assert.equal(typeof body.observer.lastAdvancedAt, "string");
     } finally {
       await app.close();
     }
