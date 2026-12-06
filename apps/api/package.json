@@ -13,7 +13,8 @@
   "dependencies": {
     "@payblo/shared": "workspace:*",
     "fastify": "5.12.8",
-    "pg": "8.23.1"
+    "pg": "8.23.1",
+    "viem": "2.58.10"
   },
   "devDependencies": {
     "@types/node": "22.20.7",
