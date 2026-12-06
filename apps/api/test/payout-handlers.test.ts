@@ -204,8 +204,13 @@ async function markPaying(orderId: Bytes32, intentId: Bytes32): Promise<void> {
  *
  * Inputs:
  *   cashfreeClient - Fake Cashfree the handler under test should call.
- *   vaultState - Overrides what readOrder reports, to simulate a chain that
- *   does not agree with what was relayed.
+ *   vaultState.initialState - Order state code readOrder reports before
+ *   anything is relayed (1 ASSIGNED, 2 PAYING, 3 RECONCILING). Defaults to 1.
+ *   Each relayed call then moves it the way the vault would.
+ *   vaultState.stuck - When true, relayed calls "succeed" but the state never
+ *   moves, to simulate a chain that does not agree with what was relayed.
+ *   vaultState.providerRefHash - Reference readOrder reports instead of the
+ *   one markPaymentInitiated bound.
  *
  * Returns:
  *   payout - Dependencies for makeStartPayoutHandler / makeReconcileAttemptHandler.
@@ -215,10 +220,17 @@ async function markPaying(orderId: Bytes32, intentId: Bytes32): Promise<void> {
  */
 function fakePayoutDeps(
   cashfreeClient: CashfreeClient,
-  vaultState: { stateCode?: number; providerRefHash?: Bytes32 } = {},
+  vaultState: { initialState?: number; stuck?: boolean; providerRefHash?: Bytes32 } = {},
 ): { payout: PayoutDeps; sent: Array<{ to: Address; data: `0x${string}` }> } {
   const sent: Array<{ to: Address; data: `0x${string}` }> = [];
   let boundRef: Bytes32 = `0x${"00".repeat(32)}`;
+  let stateCode = vaultState.initialState ?? 1;
+  const nextState: Record<string, number> = {
+    markPaymentInitiated: 2,
+    markReconciling: 3,
+    recordTerminalFailure: 4,
+    releaseAfterSuccess: 5,
+  };
   const walletClient = {
     sendTransaction: async (args: { to: Address; data: `0x${string}` }) => {
       sent.push(args);
@@ -226,6 +238,8 @@ function fakePayoutDeps(
       if (decoded.functionName === "markPaymentInitiated") {
         boundRef = (decoded.args as readonly unknown[])[2] as Bytes32;
       }
+      const moved = nextState[decoded.functionName];
+      if (moved !== undefined && vaultState.stuck !== true) stateCode = moved;
       return hex32();
     },
   } as unknown as WalletClient<Transport, Chain | undefined, Account>;
@@ -238,7 +252,7 @@ function fakePayoutDeps(
       maxFeeUsdc: 10_000n,
       minInrPaise: 8_000_000n,
       deadline: 4_000_000_000n,
-      state: vaultState.stateCode ?? 2,
+      state: stateCode,
       attempt: 1n,
       settler: SETTLER,
       providerRefHash: vaultState.providerRefHash ?? boundRef,
@@ -355,6 +369,50 @@ describe("payout handlers", { skip }, () => {
       assert.equal(reconcileJobs.rows.length, 1);
     });
 
+    it("starts the payout when the vault shows ASSIGNED before the observer has recorded it", async () => {
+      // The projection still says LOCKED: POST /quotes/assign queues this job
+      // as soon as the assignment confirms, ahead of the next observation.
+      const { orderId } = await createIntentWithOrder();
+      await recordQuote(
+        pool,
+        { chainId: 296n, verifyingContract: VAULT },
+        {
+          orderId,
+          attempt: 1n,
+          settler: SETTLER,
+          recipientCommitment: hex32(),
+          settlementAsset: ASSET,
+          principalUsdc: 1_000_000n,
+          feeUsdc: 10_000n,
+          amountInrPaise: 8_000_000n,
+          expiry: nowSeconds() + 3600n,
+          nonce: BigInt(Math.floor(Math.random() * 1_000_000_000)),
+        },
+        `0x${"cd".repeat(65)}`,
+      );
+      let initiateCalls = 0;
+      const cashfree = stubCashfree(
+        async () => {
+          initiateCalls += 1;
+          return { providerEventId: "cf-before-observer" };
+        },
+        async () => {
+          throw new Error("not used");
+        },
+      );
+      const { payout } = fakePayoutDeps(cashfree);
+      await enqueueJob(pool, {
+        kind: JobKind.START_PAYOUT,
+        dedupeKey: `start-payout:${orderId}:1`,
+        orderId,
+        attemptNumber: 1n,
+      });
+
+      const tick = await runOnce({ pool, config, handlers: buildHandlers(null, payout) });
+      assert.equal(tick.outcome, "completed");
+      assert.equal(initiateCalls, 1);
+    });
+
     it("does not call Cashfree again when the order already left ASSIGNED", async () => {
       const { orderId, intentId } = await createAssignedOrderWithQuote();
       await markPaying(orderId, intentId);
@@ -368,7 +426,7 @@ describe("payout handlers", { skip }, () => {
           throw new Error("not used");
         },
       );
-      const { payout } = fakePayoutDeps(cashfree);
+      const { payout } = fakePayoutDeps(cashfree, { initialState: 2 });
       await enqueueJob(pool, {
         kind: JobKind.START_PAYOUT,
         dedupeKey: `start-payout:${orderId}:1:retry`,
@@ -452,7 +510,7 @@ describe("payout handlers", { skip }, () => {
         },
       );
       // The relay "succeeds" but the chain still reports ASSIGNED (code 1).
-      const { payout } = fakePayoutDeps(cashfree, { stateCode: 1 });
+      const { payout } = fakePayoutDeps(cashfree, { stuck: true });
       const { jobId } = await enqueueJob(pool, {
         kind: JobKind.START_PAYOUT,
         dedupeKey: `start-payout:${orderId}:1:mismatch`,
@@ -482,7 +540,7 @@ describe("payout handlers", { skip }, () => {
           providerEventId: "cf-pending-1",
         }),
       );
-      const { payout, sent } = fakePayoutDeps(cashfree);
+      const { payout, sent } = fakePayoutDeps(cashfree, { initialState: 2 });
       await enqueueJob(pool, {
         kind: JobKind.RECONCILE_ATTEMPT,
         dedupeKey: `reconcile:${orderId}:1`,
@@ -512,7 +570,7 @@ describe("payout handlers", { skip }, () => {
           providerEventId: "cf-success-2",
         }),
       );
-      const { payout, sent } = fakePayoutDeps(cashfree);
+      const { payout, sent } = fakePayoutDeps(cashfree, { initialState: 2 });
       await enqueueJob(pool, {
         kind: JobKind.RECONCILE_ATTEMPT,
         dedupeKey: `reconcile:${orderId}:1`,
@@ -544,7 +602,7 @@ describe("payout handlers", { skip }, () => {
           providerEventId: "cf-failed-1",
         }),
       );
-      const { payout, sent } = fakePayoutDeps(cashfree);
+      const { payout, sent } = fakePayoutDeps(cashfree, { initialState: 2 });
       await enqueueJob(pool, {
         kind: JobKind.RECONCILE_ATTEMPT,
         dedupeKey: `reconcile:${orderId}:1`,
@@ -599,7 +657,7 @@ describe("payout handlers", { skip }, () => {
           providerEventId: "cf-success-3",
         }),
       );
-      const { payout, sent } = fakePayoutDeps(cashfree);
+      const { payout, sent } = fakePayoutDeps(cashfree, { initialState: 3 });
       await enqueueJob(pool, {
         kind: JobKind.RECONCILE_ATTEMPT,
         dedupeKey: `reconcile:${orderId}:1`,
@@ -626,7 +684,7 @@ describe("payout handlers", { skip }, () => {
           providerEventId: "cf-unknown-1",
         }),
       );
-      const { payout, sent } = fakePayoutDeps(cashfree);
+      const { payout, sent } = fakePayoutDeps(cashfree, { initialState: 2 });
       await enqueueJob(pool, {
         kind: JobKind.RECONCILE_ATTEMPT,
         dedupeKey: `reconcile:${orderId}:1`,
@@ -655,7 +713,7 @@ describe("payout handlers", { skip }, () => {
           providerEventId: "cf-success-ref",
         }),
       );
-      const { payout, sent } = fakePayoutDeps(cashfree);
+      const { payout, sent } = fakePayoutDeps(cashfree, { initialState: 2 });
       await enqueueJob(pool, {
         kind: JobKind.RECONCILE_ATTEMPT,
         dedupeKey: `reconcile:${orderId}:1`,

@@ -89,6 +89,78 @@ approval first.
    is in flight, and confirm the timeline resumes. A job that was mid-effect
    is quarantined for review, never silently retried.
 
+## Live runs
+
+Every step below spends testnet funds or publishes something. Run the dry
+run, get the team's approval for the exact amounts it prints, and only then
+send. Record each result in [EVIDENCE.md](EVIDENCE.md).
+
+### Settler setup (once per settler)
+
+On the deployed registry, the settler account calls
+`registerAgent(agentId, ensNamehash, account)`. It then approves the
+registry for the bond and calls `depositBond(amount)`, then
+`setActive(true)`. Without `setActive(true)`, every assignment reverts with
+`SettlerInactive`. The INT01 suite found this. Bond needed per order equals
+the quote's `principalUsdc`.
+
+### EX05 swaps
+
+The swap command prints a dry-run plan by default and signs nothing:
+
+```bash
+cd apps/api
+SEPOLIA_RPC_URL=... node src/dex/swap-cli.ts --venue uniswap-sepolia \
+  --token-in 0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14 \
+  --token-out 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238 \
+  --amount-in 1000000000000000 --max-amount-in 1000000000000000 \
+  --fee-tier 500 --max-slippage-bps 100 --payer <demo wallet>
+```
+
+That example is 0.001 WETH to Sepolia USDC through the 0.05% pool. The plan
+shows:
+- the live quote, the pool and its liquidity
+- the floor (`amountOutMin`)
+- the payer's balance and allowance
+- the gas estimate and the exact calldata
+
+To send:
+
+1. Give the demo wallet the input token. On Sepolia, `deposit()` on WETH
+   wraps ETH. Approve the router (`0x3bFA4769FB09eefC5a80d6E87c3B9C650f7Ae48E`)
+   for exactly `amount-in`.
+2. Rerun until `readyToSend` is true, then get approval for the printed
+   amounts.
+3. Rerun with `--broadcast --amount-out-min <approved floor>` and
+   `SWAP_PRIVATE_KEY` set for the payer. The command re-quotes and re-checks
+   everything, sends once, and verifies the balance changes against the plan.
+   It writes `deployments/evidence/swap-<venue>-<txHash>.json`.
+
+If the command reports `Swap NOT verified`, do not resend. Read the evidence
+file and the explorer first.
+
+For Hedera, use `--venue saucerswap-hedera` and `HEDERA_TESTNET_RPC_URL`
+(for example `https://testnet.hashio.io/api`). The tested pair is WHBAR token
+`0x0000000000000000000000000000000000003ad2` to SAUCE
+`0x0000000000000000000000000000000000120f46` at `--fee-tier 3000`. On Hedera
+the payer must **associate** both HTS tokens with its account before the
+swap. Otherwise the swap fails with `TOKEN_NOT_ASSOCIATED_TO_ACCOUNT`. Pass
+`--decision-ref <id>` to tie the swap to the AI05 decision that chose it.
+
+### INT01 on testnet
+
+The local suite (`pnpm --filter @payblo/api test:e2e`) runs the same steps
+against Anvil. On testnet, after EX01 and with the API configured:
+
+1. Create an intent and lock it from `/pay` with the owner wallet.
+2. Assign a signed settler quote (the auction, or `POST /quotes/assign`).
+3. Watch `/orders/<id>` through the payout, the attestation and SETTLED.
+4. For the failure path, use a recipient that fails in the provider (the
+   simulator fails any UPI id starting with `fail`). Check for a verified
+   failure, then reopen the order (`reopenOrder`) and settle a second
+   attempt.
+5. Record every transaction link and the final balances.
+
 ## Rollback
 
 - Web: promote the previous Vercel deployment.

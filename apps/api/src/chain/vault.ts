@@ -1,4 +1,4 @@
-import { encodeFunctionData, recoverAddress } from "viem";
+import { encodeFunctionData, keccak256, recoverAddress, toHex } from "viem";
 import type { PublicClient } from "viem";
 import {
   ATTESTATION_STATUS_CODE,
@@ -683,4 +683,21 @@ export async function buildRecordTerminalFailureCall(
     args: [attestationArgTuple(attestation), signature],
   });
   return { to: domain.verifyingContract, data, functionName: "recordTerminalFailure" };
+}
+
+/**
+ * The agent id a settler registers under: keccak256 of "payblo:<name>", so
+ * the same name always maps to the same id and a second registration of it
+ * is refused by the registry.
+ *
+ * Inputs:
+ *   name - Settler name, e.g. "alpha".
+ *
+ * Returns:
+ *   The 32-byte agent id.
+ *
+ * Errors: None.
+ */
+export function agentIdFor(name: string): `0x${string}` {
+  return keccak256(toHex(`payblo:${name}`));
 }
