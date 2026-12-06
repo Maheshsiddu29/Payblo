@@ -163,6 +163,25 @@ async function expireLease(jobId: string): Promise<void> {
   );
 }
 
+
+/**
+ * Returns the claim token of a job a test has just claimed.
+ *
+ * Inputs:
+ *   job - A job returned by claimJob or readJob while CLAIMED, or null.
+ *
+ * Returns:
+ *   The claim token.
+ *
+ * Errors:
+ *   AssertionError - If there is no job or it carries no token.
+ */
+function tokenOf(job: { claimToken: string | null } | null | undefined): string {
+  assert.ok(job !== null && job !== undefined, "expected a job");
+  assert.ok(job.claimToken !== null, "a claimed job must carry its claim token");
+  return job.claimToken;
+}
+
 describe("persistence", { skip }, () => {
   before(async () => {
     schema = `payblo_test_${randomBytes(6).toString("hex")}`;
@@ -172,7 +191,7 @@ describe("persistence", { skip }, () => {
 
     pool = createPool(TEST_DATABASE_URL, 10, schema);
     const applied = await runMigrations(pool);
-    assert.deepEqual(applied, ["001_init.sql"]);
+    assert.deepEqual(applied, ["001_init.sql", "002_chain_cursor.sql", "003_claim_fencing.sql"]);
     config = testConfig();
   });
 
@@ -451,8 +470,8 @@ describe("persistence", { skip }, () => {
     const dedupeKey = `started:${randomBytes(6).toString("hex")}`;
     const { jobId } = await enqueueJob(pool, { kind: "START_PAYOUT", dedupeKey });
 
-    await claimJob(pool, "worker-that-died", 30);
-    assert.equal(await markEffectStarted(pool, jobId), true);
+    const died = await claimJob(pool, "worker-that-died", 30);
+    assert.equal(await markEffectStarted(pool, jobId, tokenOf(died)), true);
     await expireLease(jobId);
 
     const recovered = await recoverExpiredLeases(pool);
@@ -476,7 +495,8 @@ describe("persistence", { skip }, () => {
     const dedupeKey = `reconcile:${randomBytes(6).toString("hex")}`;
     const { jobId } = await enqueueJob(pool, { kind: "START_PAYOUT", dedupeKey });
     await claimJob(pool, "worker-a", 30);
-    await markEffectStarted(pool, jobId);
+    const held = await readJob(pool, jobId);
+    await markEffectStarted(pool, jobId, tokenOf(held));
     await expireLease(jobId);
     await recoverExpiredLeases(pool);
 
@@ -502,7 +522,7 @@ describe("persistence", { skip }, () => {
     });
 
     await claimJob(pool, "worker-a", 30);
-    assert.equal(await failJob(pool, jobId, "read timed out"), JobState.PENDING);
+    assert.equal(await failJob(pool, jobId, tokenOf(await readJob(pool, jobId)), "read timed out"), JobState.PENDING);
 
     const job = await readJob(pool, jobId);
     assert.equal(job?.attemptsMade, 1);
@@ -518,7 +538,7 @@ describe("persistence", { skip }, () => {
     });
 
     await claimJob(pool, "worker-a", 30);
-    assert.equal(await failJob(pool, jobId, "still failing"), JobState.FAILED);
+    assert.equal(await failJob(pool, jobId, tokenOf(await readJob(pool, jobId)), "still failing"), JobState.FAILED);
     assert.equal((await readJob(pool, jobId))?.state, JobState.FAILED);
   });
 
@@ -530,10 +550,10 @@ describe("persistence", { skip }, () => {
       maxAttempts: 5,
     });
 
-    await claimJob(pool, "worker-a", 30);
-    await markEffectStarted(pool, jobId);
+    const claimed = await claimJob(pool, "worker-a", 30);
+    await markEffectStarted(pool, jobId, tokenOf(claimed));
     assert.equal(
-      await failJob(pool, jobId, "provider connection dropped"),
+      await failJob(pool, jobId, tokenOf(claimed), "provider connection dropped"),
       JobState.NEEDS_RECONCILIATION,
     );
   });

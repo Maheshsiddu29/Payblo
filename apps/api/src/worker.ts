@@ -20,6 +20,15 @@ import {
  * false result means this worker no longer holds the lease and another worker
  * may already be on the job.
  */
+/**
+ * How often expired leases are swept, in milliseconds.
+ *
+ * Short enough that a stranded job waits seconds, not until a restart. Long
+ * enough that the sweep does not add a query to every single pass of a busy
+ * queue.
+ */
+export const LEASE_SWEEP_INTERVAL_MS = 5_000;
+
 export type HandlerContext = {
   pool: Pool;
   config: PersistenceConfig;
@@ -88,33 +97,40 @@ export async function recoverOnStart(
  */
 export async function runOnce(deps: WorkerDeps): Promise<WorkerTick> {
   const workerId = deps.workerId ?? randomUUID();
-  const job = await claimJob(deps.pool, workerId, deps.config.jobLeaseSeconds);
-  if (job === null) {
+  const claimed = await claimJob(deps.pool, workerId, deps.config.jobLeaseSeconds);
+  if (claimed === null) {
     return { outcome: "idle" };
   }
+  // A job returned by claimJob always holds the token of its claim. Anything
+  // else would mean the row was not claimed, and proceeding would act with no
+  // fence at all, so it is refused rather than passed through as undefined.
+  if (claimed.claimToken === null) {
+    throw new Error(`Job ${claimed.jobId} came back from claimJob without a claim token`);
+  }
+  const job = { ...claimed, claimToken: claimed.claimToken };
 
   const handler = deps.handlers[job.kind];
   if (handler === undefined) {
     const reason = `No handler is registered for job kind ${job.kind}`;
-    const state = await failJob(deps.pool, job.jobId, reason);
+    const state = await failJob(deps.pool, job.jobId, job.claimToken, reason);
     return { outcome: "failed", jobId: job.jobId, kind: job.kind, state, reason };
   }
 
   const context: HandlerContext = {
     pool: deps.pool,
     config: deps.config,
-    beginEffect: () => markEffectStarted(deps.pool, job.jobId),
+    beginEffect: () => markEffectStarted(deps.pool, job.jobId, job.claimToken),
   };
 
   try {
     await handler(job, context);
   } catch (error) {
     const reason = redactError(error);
-    const state = await failJob(deps.pool, job.jobId, reason);
+    const state = await failJob(deps.pool, job.jobId, job.claimToken, reason);
     return { outcome: "failed", jobId: job.jobId, kind: job.kind, state, reason };
   }
 
-  const completed = await completeJob(deps.pool, job.jobId);
+  const completed = await completeJob(deps.pool, job.jobId, job.claimToken);
   if (!completed) {
     throw new Error(
       `Job ${job.jobId} could not be completed because the lease was no longer held`,
@@ -166,12 +182,20 @@ export function startWorker(
       onTick?.({ outcome: "error", reason: redactError(error) });
     }
 
+    // Recovery is swept on a fixed cadence, not only when the queue goes idle.
+    // Recovering only on idle stranded expired leases for as long as the queue
+    // stayed busy, and a busy queue is the one that accumulates them.
+    let lastSweep = 0;
     while (running) {
       try {
+        const now = Date.now();
+        if (now - lastSweep >= LEASE_SWEEP_INTERVAL_MS) {
+          lastSweep = now;
+          await recoverExpiredLeases(deps.pool);
+        }
         const tick = await runOnce(deps);
         onTick?.(tick);
         if (tick.outcome === "idle") {
-          await recoverExpiredLeases(deps.pool);
           await sleep(pollIntervalMs);
         }
       } catch (error) {

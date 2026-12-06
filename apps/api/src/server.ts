@@ -1,19 +1,39 @@
 import type { Pool } from "pg";
 import { type ApiDeps, buildApp } from "./app.ts";
-import { loadConfig, loadPersistenceConfig } from "./config.ts";
+import { loadChainConfig, loadConfig, loadPersistenceConfig } from "./config.ts";
 import { createPool, runMigrations } from "./db.ts";
-import type { JobHandler } from "./worker.ts";
+import { createVerifiedClient } from "./dex/client.ts";
+import {
+  type ChainDeps,
+  OBSERVE_INTERVAL_MS,
+  buildHandlers,
+  enqueueObservation,
+} from "./handlers.ts";
 import { recoverOnStart, startWorker } from "./worker.ts";
 
 /**
- * Handlers this process knows how to run.
+ * Opens a chain client for the configured vault, or reports there is none.
  *
- * It is deliberately empty. Every job kind reaches a chain or a payout
- * provider, and those clients are EX02 and EX04. A job with no handler is
- * recorded as failed with that reason rather than being silently dropped or
- * treated as done.
+ * The chain id is read from the endpoint rather than trusted from
+ * configuration, so an RPC URL pointing at the wrong network is refused here
+ * instead of producing an orders projection built from another chain's logs.
+ *
+ * Inputs: none. Reads CHAIN_RPC_URL, CHAIN_ID, VAULT_ADDRESS,
+ * VAULT_START_BLOCK and CHAIN_CONFIRMATIONS from the environment.
+ *
+ * Returns:
+ *   The chain dependencies, or null when no vault is configured.
+ *
+ * Errors:
+ *   Error - If some chain settings are present but any is missing or invalid.
+ *   ProtocolError INVALID_POLICY - If the endpoint serves another chain.
  */
-const HANDLERS: Readonly<Record<string, JobHandler>> = {};
+async function openChain(): Promise<ChainDeps | null> {
+  const config = loadChainConfig();
+  if (config === null) return null;
+  const client = await createVerifiedClient(config.rpcUrl, config.chainId);
+  return { client, config };
+}
 
 /**
  * Opens the database, applies migrations and reports what the API may serve.
@@ -68,6 +88,7 @@ async function start(): Promise<void> {
   let app: ReturnType<typeof buildApp> | undefined;
   let pool: Pool | undefined;
   let worker: { stop: () => Promise<void> } | undefined;
+  let observeTimer: NodeJS.Timeout | undefined;
 
   try {
     const config = loadConfig();
@@ -86,11 +107,46 @@ async function start(): Promise<void> {
         { returnedToPending: recovered.returnedToPending, quarantined: recovered.quarantined },
         "Recovered jobs stranded by a previous process",
       );
-      worker = startWorker({ ...deps, handlers: HANDLERS }, 500, (tick) => {
+      const chain = await openChain();
+      if (chain === null) {
+        app.log.warn(
+          "No vault configured. OBSERVE_ORDER has no handler, so observation jobs will fail rather than appear to succeed.",
+        );
+      } else {
+        app.log.info(
+          {
+            chainId: chain.config.chainId.toString(),
+            vaultAddress: chain.config.vaultAddress,
+            startBlock: chain.config.startBlock.toString(),
+          },
+          "Observing vault logs",
+        );
+      }
+
+      worker = startWorker({ ...deps, handlers: buildHandlers(chain) }, 500, (tick) => {
         if (tick.outcome === "failed" || tick.outcome === "error") {
           app?.log.warn(tick, "Worker pass did not succeed");
         }
       });
+
+      if (chain !== null) {
+        // Observation is polling: an order reaches the vault's logs after the
+        // intent was created, and its later events arrive later still, so
+        // nothing per-order can trigger it. The ticker only queues a job; the
+        // worker runs it, and the dedupe key keeps repeats to one job per
+        // interval even across a restart or a second process.
+        const chainDeps = chain;
+        const pollPool = deps.pool;
+        observeTimer = setInterval(() => {
+          void enqueueObservation(pollPool, chainDeps.config, Date.now()).catch(
+            (error: unknown) => {
+              app?.log.warn({ error: String(error) }, "Could not queue an observation job");
+            },
+          );
+        }, OBSERVE_INTERVAL_MS);
+        // Do not hold the process open on this timer alone.
+        observeTimer.unref();
+      }
     }
 
     await app.listen({ host: config.host, port: config.port });
@@ -98,6 +154,9 @@ async function start(): Promise<void> {
     const shutdown = async (signal: string): Promise<void> => {
       app?.log.info({ signal }, "Shutting down");
       try {
+        // Stop queueing new work before draining, so the worker is not handed
+        // a fresh job while it is finishing the one it holds.
+        if (observeTimer !== undefined) clearInterval(observeTimer);
         await worker?.stop();
         await app?.close();
         await pool?.end();
