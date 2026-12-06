@@ -9,13 +9,12 @@ import { ProtocolError } from "@payblo/shared";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPool, runMigrations, withTransaction } from "../src/db.ts";
-import { VAULT_EVENTS_ABI, decodeVaultLog } from "../src/chain/events.ts";
+import { INTENT_EVENTS_ABI, VAULT_EVENTS_ABI, decodeVaultLog } from "../src/chain/events.ts";
 import {
   MAX_BLOCK_SPAN,
   advanceCursor,
   observeRange,
   readCursor,
-  resolveIntentId,
   toObservation,
 } from "../src/chain/observer.ts";
 import { loadChainConfig } from "../src/config.ts";
@@ -26,6 +25,8 @@ const OWNER = `0x${"22".repeat(20)}` as Address;
 const SETTLER = `0x${"33".repeat(20)}` as Address;
 const VAULT = `0x${"44".repeat(20)}` as Address;
 const REF_HASH = `0x${"55".repeat(32)}` as Bytes32;
+const ZERO_ADDRESS = `0x${"00".repeat(20)}` as Address;
+const ZERO_BYTES32 = `0x${"00".repeat(32)}` as Bytes32;
 
 /**
  * Builds a log the way a chain would present one, for a named vault event.
@@ -74,8 +75,47 @@ function vaultLog(eventName: string, args: Record<string, unknown>): Log {
   } as unknown as Log;
 }
 
+/**
+ * Builds the IntentConsumed log a real createAndLockOrder call emits
+ * alongside OrderCreated, in the same transaction.
+ *
+ * Inputs:
+ *   intentId - Intent the order consumed.
+ *   orderId - Order it created.
+ *   overrides - Log fields to replace, so a test can place it in the same
+ *   transaction and block as its OrderCreated log.
+ *
+ * Returns:
+ *   A log carrying real encoded topics.
+ *
+ * Errors: None.
+ */
+function intentConsumedLog(
+  intentId: Bytes32,
+  orderId: Bytes32,
+  overrides: Partial<Log> = {},
+): Log {
+  const topics = encodeEventTopics({
+    abi: INTENT_EVENTS_ABI,
+    eventName: "IntentConsumed",
+    args: { intentId, orderId },
+  });
+  return {
+    address: VAULT,
+    topics,
+    data: "0x",
+    blockNumber: 100n,
+    blockHash: `0x${"ab".repeat(32)}`,
+    transactionHash: `0x${randomBytes(32).toString("hex")}`,
+    transactionIndex: 0,
+    logIndex: 2,
+    removed: false,
+    ...overrides,
+  } as unknown as Log;
+}
+
 describe("vault event decoding", () => {
-  it("decodes OrderCreated with the owner and ceiling that identify its intent", () => {
+  it("decodes OrderCreated with the owner and ceiling carried for the authorization check", () => {
     const event = decodeVaultLog(
       vaultLog("OrderCreated", { orderId: ORDER_ID, owner: OWNER, maxDebitUsdc: 5_000_000n }),
     );
@@ -90,7 +130,7 @@ describe("vault event decoding", () => {
     assert.equal(event.terminalFailureVerified, false);
   });
 
-  it("decodes QuoteAssigned with its attempt and settler", () => {
+  it("decodes QuoteAssigned with its attempt and settler, and records the attempt", () => {
     const event = decodeVaultLog(
       vaultLog("QuoteAssigned", {
         orderId: ORDER_ID,
@@ -103,6 +143,7 @@ describe("vault event decoding", () => {
     assert.equal(event.state, "ASSIGNED");
     assert.equal(event.attempt, 1n);
     assert.equal(event.settlerAddress, SETTLER);
+    assert.equal(event.recordsAttempt, true);
   });
 
   it("decodes PaymentInitiated and records the provider as initiated, not successful", () => {
@@ -113,6 +154,8 @@ describe("vault event decoding", () => {
     assert.equal(event.state, "PAYING");
     assert.equal(event.providerRefHash, REF_HASH);
     assert.equal(event.providerStatus, "INITIATED");
+    // The vault's markPaymentInitiated never touches order.settler.
+    assert.equal(event.setsSettler, false);
   });
 
   it("records the provider as unknown while reconciling, never as a guess", () => {
@@ -122,6 +165,8 @@ describe("vault event decoding", () => {
     assert.ok(event !== null);
     assert.equal(event.state, "RECONCILING");
     assert.equal(event.providerStatus, "UNKNOWN");
+    assert.equal(event.setsSettler, false);
+    assert.equal(event.setsProviderRefHash, false);
   });
 
   it("marks a final failure as verified, because the vault required an attestation", () => {
@@ -132,6 +177,10 @@ describe("vault event decoding", () => {
     assert.equal(event.state, "FINAL_FAILED");
     assert.equal(event.providerStatus, "FINAL_FAILURE");
     assert.equal(event.terminalFailureVerified, true);
+    // releaseAfterSuccess and recordTerminalFailure never clear the settler
+    // or the provider reference; only state actually changes.
+    assert.equal(event.setsSettler, false);
+    assert.equal(event.setsProviderRefHash, false);
   });
 
   it("decodes Settled as settled and successful", () => {
@@ -157,15 +206,24 @@ describe("vault event decoding", () => {
       assert.ok(event !== null, name);
       assert.equal(event.state, "LOCKED", name);
       assert.equal(event.providerStatus, "NONE", name);
+      // Both clear the settler in the contract; AssignmentInvalidated does
+      // not touch order.attempt, which OrderReopened's own attempt value does
+      // (it is already equal to what was stored).
+      assert.equal(event.setsSettler, true, name);
     }
   });
 
-  it("decodes OrderCancelled as cancelled", () => {
+  it("decodes OrderCancelled as cancelled, and preserves attempt, settler and provider ref", () => {
     const event = decodeVaultLog(
       vaultLog("OrderCancelled", { orderId: ORDER_ID, amountUsdc: 5_000_000n }),
     );
     assert.ok(event !== null);
     assert.equal(event.state, "CANCELLED");
+    // cancelOrder does not touch order.attempt, order.settler or
+    // order.providerRefHash; the event does not even name an attempt.
+    assert.equal(event.setsAttempt, false);
+    assert.equal(event.setsSettler, false);
+    assert.equal(event.setsProviderRefHash, false);
   });
 
   it("ignores a log that is not one of the order events", () => {
@@ -223,15 +281,17 @@ describe("vault event decoding", () => {
 });
 
 describe("observation assembly", () => {
-  it("carries every decoded field into the observation", () => {
-    const event = decodeVaultLog(
-      vaultLog("PaymentInitiated", { orderId: ORDER_ID, attempt: 2n, providerRefHash: REF_HASH }),
-    );
+  it("carries every decoded field, and the log's block position, into the observation", () => {
+    const log = vaultLog("PaymentInitiated", {
+      orderId: ORDER_ID,
+      attempt: 2n,
+      providerRefHash: REF_HASH,
+    });
+    const event = decodeVaultLog(log);
     assert.ok(event !== null);
     const intentId = `0x${"77".repeat(32)}` as Bytes32;
-    const txHash = `0x${"cd".repeat(32)}` as Bytes32;
 
-    const observation = toObservation(event, intentId, OWNER, 296n, VAULT, txHash, 3);
+    const observation = toObservation(event, intentId, OWNER, 296n, VAULT, log);
 
     assert.equal(observation.chainId, 296n);
     assert.equal(observation.intentId, intentId);
@@ -244,6 +304,24 @@ describe("observation assembly", () => {
     assert.equal(observation.providerStatus, "INITIATED");
     assert.equal(observation.kind, "PaymentInitiated");
     assert.equal(observation.logIndex, 3);
+    assert.equal(observation.blockNumber, 100n);
+    assert.equal(observation.blockHash, `0x${"ab".repeat(32)}`);
+    assert.equal(observation.txIndex, 0);
+    assert.equal(observation.setsSettler, false);
+    assert.equal(observation.recordsAttempt, true);
+  });
+
+  it("refuses to build an observation from a log with no block position", () => {
+    const log = {
+      ...vaultLog("OrderCreated", { orderId: ORDER_ID, owner: OWNER, maxDebitUsdc: 1n }),
+      blockNumber: null,
+    } as unknown as Log;
+    const event = decodeVaultLog(log);
+    assert.ok(event !== null);
+    assert.throws(
+      () => toObservation(event, ZERO_BYTES32, OWNER, 296n, VAULT, log),
+      (error: unknown) => error instanceof ProtocolError,
+    );
   });
 });
 
@@ -297,7 +375,7 @@ describe("chain configuration", () => {
 
 const testDatabaseUrl = (process.env.TEST_DATABASE_URL ?? "").trim();
 describe(
-  "chain cursor and intent linking",
+  "chain cursor and exact intent binding",
   {
     skip:
       testDatabaseUrl === ""
@@ -324,21 +402,50 @@ describe(
       await teardown.end();
     });
 
+    /** The default intent authorization the stub vault's getOrder returns, unless overridden. */
+    const DEFAULT_RECIPIENT_COMMITMENT = `0x${"9a".repeat(32)}` as Bytes32;
+    const DEFAULT_MAX_FEE_USDC = 0n;
+    const DEFAULT_MIN_INR_PAISE = 1n;
+    const DEFAULT_DEADLINE_SECONDS = 3600n;
+
+    /** Fields of one stored intent, matching what insertIntent wrote. */
+    type IntentFixture = {
+      intentId: Bytes32;
+      ownerAddress: Address;
+      maxDebitUsdc: bigint;
+      recipientCommitment: Bytes32;
+      maxFeeUsdc: bigint;
+      minInrPaise: bigint;
+      deadlineSeconds: bigint;
+    };
+
     /**
      * Inserts an intent directly, to stand in for a customer request.
      *
      * Inputs:
      *   ownerAddress - Owner of the intent.
      *   maxDebitUsdc - Debit ceiling in USDC native units.
+     *   overrides - Fields to replace, for a test that needs a specific
+     *   recipient commitment or ceiling to check the authorization logic.
      *
      * Returns:
-     *   The new intent id.
+     *   The fixture, with every field the on-chain Order would also carry.
      *
      * Errors:
      *   DatabaseError - If the insert failed.
      */
-    async function insertIntent(ownerAddress: Address, maxDebitUsdc: bigint): Promise<Bytes32> {
+    async function insertIntent(
+      ownerAddress: Address,
+      maxDebitUsdc: bigint,
+      overrides: Partial<
+        Pick<IntentFixture, "recipientCommitment" | "maxFeeUsdc" | "minInrPaise" | "deadlineSeconds">
+      > = {},
+    ): Promise<IntentFixture> {
       const intentId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const recipientCommitment = overrides.recipientCommitment ?? DEFAULT_RECIPIENT_COMMITMENT;
+      const maxFeeUsdc = overrides.maxFeeUsdc ?? DEFAULT_MAX_FEE_USDC;
+      const minInrPaise = overrides.minInrPaise ?? DEFAULT_MIN_INR_PAISE;
+      const deadlineSeconds = overrides.deadlineSeconds ?? DEFAULT_DEADLINE_SECONDS;
       await pool.query(
         `INSERT INTO intents (
            intent_id, owner_id, owner_address, idempotency_key, request_digest,
@@ -352,26 +459,123 @@ describe(
           ownerAddress,
           randomBytes(8).toString("hex"),
           `0x${randomBytes(32).toString("hex")}`,
-          `0x${randomBytes(32).toString("hex")}`,
+          recipientCommitment,
           randomBytes(16),
           randomBytes(12),
           randomBytes(16),
           `0x${randomBytes(32).toString("hex")}`,
           `0x${"66".repeat(20)}`,
           maxDebitUsdc.toString(),
-          "0",
-          "1",
+          maxFeeUsdc.toString(),
+          minInrPaise.toString(),
           "BALANCED",
-          "3600",
+          deadlineSeconds.toString(),
         ],
       );
-      return intentId;
+      return {
+        intentId,
+        ownerAddress,
+        maxDebitUsdc,
+        recipientCommitment,
+        maxFeeUsdc,
+        minInrPaise,
+        deadlineSeconds,
+      };
     }
 
-    it("creates a cursor at the starting block and reads it back", async () => {
+    /**
+     * A chain client that answers only what observeRange asks, from a fixed
+     * list of logs and a fixed map of orders getOrder may be asked about.
+     * Real encoded logs go through the real decoder; only the transport is
+     * stubbed, so the test still exercises decoding and mapping.
+     *
+     * Inputs:
+     *   chainId - Chain id to report.
+     *   logs - Logs to return for any range, filtered by block number.
+     *   orders - What getOrder answers for a given order id, keyed by it.
+     *   Defaults to an empty map for tests that never reach an authorization
+     *   check (an AssignmentInvalidated with no OrderCreated, for instance).
+     *
+     * Returns:
+     *   An object usable where a PublicClient is expected.
+     *
+     * Errors:
+     *   None.
+     */
+    function stubClient(
+      chainId: bigint,
+      logs: Log[],
+      orders: Map<
+        Bytes32,
+        {
+          owner: Address;
+          recipientCommitment: Bytes32;
+          maxDebitUsdc: bigint;
+          maxFeeUsdc: bigint;
+          minInrPaise: bigint;
+          deadline: bigint;
+        }
+      > = new Map(),
+    ): PublicClient {
+      return {
+        getChainId: async () => Number(chainId),
+        getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) =>
+          logs.filter(
+            (log) =>
+              log.blockNumber !== null &&
+              log.blockNumber >= fromBlock &&
+              log.blockNumber <= toBlock,
+          ),
+        readContract: async ({ args }: { args: readonly [Bytes32] }) => {
+          const fields = orders.get(args[0]);
+          if (fields === undefined) {
+            throw new Error(`stubClient has no getOrder fixture for ${args[0]}`);
+          }
+          return {
+            owner: fields.owner,
+            recipientCommitment: fields.recipientCommitment,
+            maxDebitUsdc: fields.maxDebitUsdc,
+            maxFeeUsdc: fields.maxFeeUsdc,
+            minInrPaise: fields.minInrPaise,
+            deadline: fields.deadline,
+            state: 0,
+            attempt: 0n,
+            settler: ZERO_ADDRESS,
+            providerRefHash: ZERO_BYTES32,
+            quoteExpiry: 0n,
+            failureVerified: false,
+          };
+        },
+      } as unknown as PublicClient;
+    }
+
+    /**
+     * Builds the getOrder fixture a fresh order built from this intent would
+     * answer with, for stubClient's orders map.
+     *
+     * Inputs:
+     *   intent - Intent fixture the order was created from.
+     *
+     * Returns:
+     *   The fields readOrder would read back.
+     *
+     * Errors: None.
+     */
+    function orderFieldsFor(intent: IntentFixture) {
+      return {
+        owner: intent.ownerAddress,
+        recipientCommitment: intent.recipientCommitment,
+        maxDebitUsdc: intent.maxDebitUsdc,
+        maxFeeUsdc: intent.maxFeeUsdc,
+        minInrPaise: intent.minInrPaise,
+        deadline: intent.deadlineSeconds,
+      };
+    }
+
+    it("creates a cursor one block before the starting block, so the first scan includes it", async () => {
       await withTransaction(pool, async (tx) => {
         const cursor = await readCursor(tx, 296n, VAULT, 500n);
-        assert.equal(cursor.lastScannedBlock, 500n);
+        assert.equal(cursor.lastScannedBlock, 499n);
         assert.equal(cursor.chainId, 296n);
       });
     });
@@ -383,7 +587,7 @@ describe(
       await withTransaction(pool, async (tx) => {
         const again = await readCursor(tx, 296n, VAULT, 999n);
         // The starting block applies only when the cursor is created.
-        assert.equal(again.lastScannedBlock, 500n);
+        assert.equal(again.lastScannedBlock, 499n);
       });
       const count = await pool.query<{ n: string }>(
         "SELECT count(*)::text AS n FROM chain_cursors WHERE vault_address = $1",
@@ -409,90 +613,38 @@ describe(
       });
     });
 
-    it("links an order to the one intent that matches its owner and ceiling", async () => {
-      const owner = `0x${"b1".repeat(20)}` as Address;
-      const intentId = await insertIntent(owner, 7_000_000n);
-      await withTransaction(pool, async (tx) => {
-        assert.equal(await resolveIntentId(tx, owner, 7_000_000n), intentId);
-      });
-    });
-
-    it("refuses to link when two intents are indistinguishable", async () => {
-      // Same owner, same ceiling, both waiting. Attaching the order to either
-      // would attach a payout to a recipient the customer did not choose, so
-      // the link is refused instead of guessed.
-      const owner = `0x${"b2".repeat(20)}` as Address;
-      await insertIntent(owner, 3_000_000n);
-      await insertIntent(owner, 3_000_000n);
-      await withTransaction(pool, async (tx) => {
-        assert.equal(await resolveIntentId(tx, owner, 3_000_000n), null);
-      });
-    });
-
-    it("does not link an order to an intent whose ceiling differs", async () => {
-      const owner = `0x${"b3".repeat(20)}` as Address;
-      await insertIntent(owner, 1_000_000n);
-      await withTransaction(pool, async (tx) => {
-        assert.equal(await resolveIntentId(tx, owner, 1_000_001n), null);
-      });
-    });
-
-    it("does not link an order to an unknown owner", async () => {
-      await withTransaction(pool, async (tx) => {
-        assert.equal(await resolveIntentId(tx, `0x${"b4".repeat(20)}` as Address, 1n), null);
-      });
-    });
-
-    /**
-     * A chain client that answers only what observeRange asks, from a fixed
-     * list of logs. Real encoded logs go through the real decoder; only the
-     * transport is stubbed, so the test still exercises decoding and mapping.
-     *
-     * Inputs:
-     *   chainId - Chain id to report.
-     *   logs - Logs to return for any range, filtered by block number.
-     *
-     * Returns:
-     *   An object usable where a PublicClient is expected.
-     *
-     * Errors:
-     *   None.
-     */
-    function stubClient(chainId: bigint, logs: Log[]): PublicClient {
-      return {
-        getChainId: async () => Number(chainId),
-        getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) =>
-          logs.filter(
-            (log) =>
-              log.blockNumber !== null &&
-              log.blockNumber >= fromBlock &&
-              log.blockNumber <= toBlock,
-          ),
-      } as unknown as PublicClient;
-    }
-
-    it("applies an observed order and advances the cursor past it", async () => {
+    it("applies an observed order using the exact intent link, and advances the cursor past it", async () => {
       const vault = `0x${"c1".repeat(20)}` as Address;
       const owner = `0x${"c2".repeat(20)}` as Address;
-      const intentId = await insertIntent(owner, 9_000_000n);
+      const intent = await insertIntent(owner, 9_000_000n);
       const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
-      const log = {
+      const created = {
         ...vaultLog("OrderCreated", { orderId, owner, maxDebitUsdc: 9_000_000n }),
+        address: vault,
         blockNumber: 5n,
       } as Log;
+      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 5n });
+      const orders = new Map([[orderId, orderFieldsFor(intent)]]);
 
-      const result = await observeRange(pool, stubClient(296n, [log]), 296n, vault, 0n, 10n);
+      const result = await observeRange(
+        pool,
+        stubClient(296n, [created, consumed], orders),
+        296n,
+        vault,
+        0n,
+        10n,
+      );
 
       assert.equal(result.decoded, 1);
       assert.equal(result.applied, 1);
-      assert.equal(result.unlinked, 0);
+      assert.equal(result.unresolved, 0);
       assert.equal(result.toBlock, 10n);
 
       const row = await pool.query<{ intent_id: string; state: string; owner_address: string }>(
         "SELECT intent_id, state, owner_address FROM orders WHERE order_id = $1",
         [orderId],
       );
-      assert.equal(row.rows[0]?.intent_id, intentId);
+      assert.equal(row.rows[0]?.intent_id, intent.intentId);
       assert.equal(row.rows[0]?.state, "LOCKED");
       assert.equal(row.rows[0]?.owner_address, owner);
 
@@ -505,13 +657,16 @@ describe(
     it("applies the same log once when the range is read twice", async () => {
       const vault = `0x${"c3".repeat(20)}` as Address;
       const owner = `0x${"c4".repeat(20)}` as Address;
-      await insertIntent(owner, 8_000_000n);
+      const intent = await insertIntent(owner, 8_000_000n);
       const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
-      const log = {
+      const created = {
         ...vaultLog("OrderCreated", { orderId, owner, maxDebitUsdc: 8_000_000n }),
+        address: vault,
         blockNumber: 2n,
       } as Log;
-      const client = stubClient(296n, [log]);
+      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 2n });
+      const orders = new Map([[orderId, orderFieldsFor(intent)]]);
+      const client = stubClient(296n, [created, consumed], orders);
 
       const first = await observeRange(pool, client, 296n, vault, 0n, 3n);
       assert.equal(first.applied, 1);
@@ -529,8 +684,9 @@ describe(
       assert.equal(count.rows[0]?.n, "1");
     });
 
-    it("counts a log it cannot link and still moves past it", async () => {
-      // No intent matches, so linking it would mean inventing one. The cursor
+    it("records an unresolved observation and still moves past it when no IntentConsumed names the order", async () => {
+      // No IntentConsumed log at all, which the real vault only omits if it
+      // never ran: inventing a link here would mean guessing it. The cursor
       // still advances: the log is history and will not change, and stopping
       // here would block every later order behind it.
       const vault = `0x${"c5".repeat(20)}` as Address;
@@ -541,6 +697,7 @@ describe(
           owner: `0x${"c6".repeat(20)}`,
           maxDebitUsdc: 1_234n,
         }),
+        address: vault,
         blockNumber: 1n,
       } as Log;
 
@@ -548,25 +705,120 @@ describe(
 
       assert.equal(result.decoded, 1);
       assert.equal(result.applied, 0);
-      assert.equal(result.unlinked, 1);
+      assert.equal(result.unresolved, 1);
 
       const row = await pool.query("SELECT 1 FROM orders WHERE order_id = $1", [orderId]);
       assert.equal(row.rowCount, 0);
+      const unresolved = await pool.query<{ reason: string }>(
+        "SELECT reason FROM unresolved_observations WHERE order_id = $1",
+        [orderId],
+      );
+      assert.equal(unresolved.rowCount, 1);
+      assert.match(unresolved.rows[0]!.reason, /IntentConsumed/);
       await withTransaction(pool, async (tx) => {
         const cursor = await readCursor(tx, 296n, vault, 0n);
         assert.equal(cursor.lastScannedBlock, 2n);
       });
     });
 
-    it("links a later event through the order row, not by guessing an intent", async () => {
+    it("refuses to link an order whose on-chain fields do not match the stored intent", async () => {
+      // Same owner and ceiling as a legitimate intent, but the on-chain order
+      // carries a different recipient commitment than what was stored. This
+      // is exactly the case the removed owner+amount heuristic could not
+      // catch: it would have linked this order to the wrong authorization.
       const vault = `0x${"c7".repeat(20)}` as Address;
       const owner = `0x${"c8".repeat(20)}` as Address;
-      const intentId = await insertIntent(owner, 6_000_000n);
+      const intent = await insertIntent(owner, 2_000_000n);
+      const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const created = {
+        ...vaultLog("OrderCreated", { orderId, owner, maxDebitUsdc: 2_000_000n }),
+        address: vault,
+        blockNumber: 1n,
+      } as Log;
+      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 1n });
+      const mismatched = {
+        ...orderFieldsFor(intent),
+        recipientCommitment: `0x${"ff".repeat(32)}` as Bytes32,
+      };
+      const orders = new Map([[orderId, mismatched]]);
+
+      const result = await observeRange(
+        pool,
+        stubClient(296n, [created, consumed], orders),
+        296n,
+        vault,
+        0n,
+        2n,
+      );
+
+      assert.equal(result.applied, 0);
+      assert.equal(result.unresolved, 1);
+      const row = await pool.query("SELECT 1 FROM orders WHERE order_id = $1", [orderId]);
+      assert.equal(row.rowCount, 0);
+      const unresolved = await pool.query<{ reason: string }>(
+        "SELECT reason FROM unresolved_observations WHERE order_id = $1",
+        [orderId],
+      );
+      assert.match(unresolved.rows[0]!.reason, /recipient commitment/);
+    });
+
+    it("does not let an unrelated on-chain order with matching owner and amount reuse another intent", async () => {
+      // Two intents, same owner, same debit ceiling: exactly what the
+      // removed heuristic could not tell apart. Each order now links by its
+      // own IntentConsumed log, never by guessing from owner and amount.
+      const vault = `0x${"c9".repeat(20)}` as Address;
+      const owner = `0x${"d0".repeat(20)}` as Address;
+      const first = await insertIntent(owner, 3_000_000n, {
+        recipientCommitment: `0x${"a1".repeat(32)}` as Bytes32,
+      });
+      const second = await insertIntent(owner, 3_000_000n, {
+        recipientCommitment: `0x${"a2".repeat(32)}` as Bytes32,
+      });
+      const firstOrderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const secondOrderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+
+      const logs = [
+        {
+          ...vaultLog("OrderCreated", { orderId: firstOrderId, owner, maxDebitUsdc: 3_000_000n }),
+          address: vault,
+          blockNumber: 1n,
+        },
+        intentConsumedLog(first.intentId, firstOrderId, { address: vault, blockNumber: 1n }),
+        {
+          ...vaultLog("OrderCreated", { orderId: secondOrderId, owner, maxDebitUsdc: 3_000_000n }),
+          address: vault,
+          blockNumber: 1n,
+        },
+        intentConsumedLog(second.intentId, secondOrderId, { address: vault, blockNumber: 1n }),
+      ] as Log[];
+      const orders = new Map([
+        [firstOrderId, orderFieldsFor(first)],
+        [secondOrderId, orderFieldsFor(second)],
+      ]);
+
+      const result = await observeRange(pool, stubClient(296n, logs, orders), 296n, vault, 0n, 1n);
+      assert.equal(result.applied, 2);
+
+      const rows = await pool.query<{ order_id: string; intent_id: string }>(
+        "SELECT order_id, intent_id FROM orders WHERE order_id = ANY($1)",
+        [[firstOrderId, secondOrderId]],
+      );
+      const byOrder = new Map(rows.rows.map((row) => [row.order_id, row.intent_id]));
+      assert.equal(byOrder.get(firstOrderId), first.intentId);
+      assert.equal(byOrder.get(secondOrderId), second.intentId);
+    });
+
+    it("links a later event through the order row, not by guessing an intent", async () => {
+      const vault = `0x${"d1".repeat(20)}` as Address;
+      const owner = `0x${"d2".repeat(20)}` as Address;
+      const intent = await insertIntent(owner, 6_000_000n);
       const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
       const created = {
         ...vaultLog("OrderCreated", { orderId, owner, maxDebitUsdc: 6_000_000n }),
+        address: vault,
         blockNumber: 1n,
       } as Log;
+      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 1n });
       // QuoteAssigned names no owner and no ceiling, so its intent can only
       // come from the order row written by OrderCreated.
       const assigned = {
@@ -576,13 +828,15 @@ describe(
           settler: SETTLER,
           principalUsdc: 5_000_000n,
         }),
+        address: vault,
         blockNumber: 2n,
         logIndex: 7,
       } as Log;
+      const orders = new Map([[orderId, orderFieldsFor(intent)]]);
 
       const result = await observeRange(
         pool,
-        stubClient(296n, [created, assigned]),
+        stubClient(296n, [created, consumed, assigned], orders),
         296n,
         vault,
         0n,
@@ -596,7 +850,102 @@ describe(
       );
       assert.equal(row.rows[0]?.state, "ASSIGNED");
       assert.equal(row.rows[0]?.settler_address, SETTLER);
-      assert.equal(row.rows[0]?.intent_id, intentId);
+      assert.equal(row.rows[0]?.intent_id, intent.intentId);
+
+      // QuoteAssigned's own bound settler is now the attempt's history.
+      const attempt = await pool.query<{ settler_address: string }>(
+        "SELECT settler_address FROM attempts WHERE order_id = $1 AND attempt_number = 1",
+        [orderId],
+      );
+      assert.equal(attempt.rows[0]?.settler_address, SETTLER);
+    });
+
+    it("preserves the settler through PaymentInitiated instead of erasing it", async () => {
+      const vault = `0x${"d3".repeat(20)}` as Address;
+      const owner = `0x${"d4".repeat(20)}` as Address;
+      const intent = await insertIntent(owner, 6_000_000n);
+      const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const created = {
+        ...vaultLog("OrderCreated", { orderId, owner, maxDebitUsdc: 6_000_000n }),
+        address: vault,
+        blockNumber: 1n,
+      } as Log;
+      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 1n });
+      const assigned = {
+        ...vaultLog("QuoteAssigned", { orderId, attempt: 1n, settler: SETTLER, principalUsdc: 1n }),
+        address: vault,
+        blockNumber: 2n,
+        logIndex: 1,
+      } as Log;
+      // PaymentInitiated's own ABI names no settler at all.
+      const initiated = {
+        ...vaultLog("PaymentInitiated", { orderId, attempt: 1n, providerRefHash: REF_HASH }),
+        address: vault,
+        blockNumber: 3n,
+        logIndex: 1,
+      } as Log;
+      const orders = new Map([[orderId, orderFieldsFor(intent)]]);
+
+      const result = await observeRange(
+        pool,
+        stubClient(296n, [created, consumed, assigned, initiated], orders),
+        296n,
+        vault,
+        0n,
+        3n,
+      );
+      assert.equal(result.applied, 3);
+
+      const row = await pool.query<{ state: string; settler_address: string }>(
+        "SELECT state, settler_address FROM orders WHERE order_id = $1",
+        [orderId],
+      );
+      assert.equal(row.rows[0]?.state, "PAYING");
+      assert.equal(row.rows[0]?.settler_address, SETTLER);
+    });
+
+    it("preserves the attempt number through OrderCancelled instead of resetting it to zero", async () => {
+      const vault = `0x${"d5".repeat(20)}` as Address;
+      const owner = `0x${"d6".repeat(20)}` as Address;
+      const intent = await insertIntent(owner, 6_000_000n);
+      const orderId = `0x${randomBytes(32).toString("hex")}` as Bytes32;
+      const created = {
+        ...vaultLog("OrderCreated", { orderId, owner, maxDebitUsdc: 6_000_000n }),
+        address: vault,
+        blockNumber: 1n,
+      } as Log;
+      const consumed = intentConsumedLog(intent.intentId, orderId, { address: vault, blockNumber: 1n });
+      const assigned = {
+        ...vaultLog("QuoteAssigned", { orderId, attempt: 1n, settler: SETTLER, principalUsdc: 1n }),
+        address: vault,
+        blockNumber: 2n,
+        logIndex: 1,
+      } as Log;
+      // OrderCancelled's own ABI names no attempt at all.
+      const cancelled = {
+        ...vaultLog("OrderCancelled", { orderId, amountUsdc: 6_000_000n }),
+        address: vault,
+        blockNumber: 3n,
+        logIndex: 1,
+      } as Log;
+      const orders = new Map([[orderId, orderFieldsFor(intent)]]);
+
+      const result = await observeRange(
+        pool,
+        stubClient(296n, [created, consumed, assigned, cancelled], orders),
+        296n,
+        vault,
+        0n,
+        3n,
+      );
+      assert.equal(result.applied, 3);
+
+      const row = await pool.query<{ state: string; attempt: string }>(
+        "SELECT state, attempt::text AS attempt FROM orders WHERE order_id = $1",
+        [orderId],
+      );
+      assert.equal(row.rows[0]?.state, "CANCELLED");
+      assert.equal(row.rows[0]?.attempt, "1");
     });
 
     it("refuses to read a chain other than the one configured", async () => {
@@ -609,7 +958,7 @@ describe(
     });
 
     it("reads at most MAX_BLOCK_SPAN blocks in one pass", async () => {
-      const vault = `0x${"c9".repeat(20)}` as Address;
+      const vault = `0x${"ea".repeat(20)}` as Address;
       const result = await observeRange(
         pool,
         stubClient(296n, []),
@@ -623,7 +972,7 @@ describe(
     });
 
     it("does nothing when the head is not ahead of the cursor", async () => {
-      const vault = `0x${"ca".repeat(20)}` as Address;
+      const vault = `0x${"eb".repeat(20)}` as Address;
       await withTransaction(pool, async (tx) => {
         const cursor = await readCursor(tx, 296n, vault, 0n);
         await advanceCursor(tx, cursor, 50n);
@@ -637,7 +986,7 @@ describe(
       const config = loadChainConfig({
         CHAIN_RPC_URL: "https://example.invalid/rpc",
         CHAIN_ID: "296",
-        VAULT_ADDRESS: `0x${"d1".repeat(20)}`,
+        VAULT_ADDRESS: `0x${"ec".repeat(20)}`,
         VAULT_START_BLOCK: "0",
       })!;
       const now = 1_765_000_000_000;
@@ -661,8 +1010,8 @@ describe(
         CHAIN_ID: "296",
         VAULT_START_BLOCK: "0",
       };
-      const one = loadChainConfig({ ...base, VAULT_ADDRESS: `0x${"d2".repeat(20)}` })!;
-      const two = loadChainConfig({ ...base, VAULT_ADDRESS: `0x${"d3".repeat(20)}` })!;
+      const one = loadChainConfig({ ...base, VAULT_ADDRESS: `0x${"ed".repeat(20)}` })!;
+      const two = loadChainConfig({ ...base, VAULT_ADDRESS: `0x${"ee".repeat(20)}` })!;
       const now = 1_766_000_000_000;
 
       const a = await enqueueObservation(pool, one, now);
@@ -713,28 +1062,53 @@ describe(
       }
     }
 
-    it("declares every event with the contract's exact types and indexed flags", () => {
+    /**
+     * Checks one declared event's inputs against the contract's.
+     *
+     * Inputs:
+     *   name - Event name.
+     *   inputs - This adapter's declared inputs.
+     *
+     * Returns: nothing.
+     *
+     * Errors:
+     *   AssertionError - If the event is missing, or an input's name, type,
+     *   or indexed flag disagrees.
+     */
+    function assertEventMatches(
+      name: string,
+      inputs: readonly { name: string; type: string; indexed: boolean }[],
+    ): void {
+      const theirs = contractEvents.get(name);
+      assert.ok(theirs !== undefined, `${name} is not an event on SettlementVault`);
+      assert.equal(theirs.length, inputs.length, `${name} input count`);
+      for (const [index, input] of inputs.entries()) {
+        const other: AbiInput = theirs[index]!;
+        assert.equal(other.name, input.name, `${name}.${input.name} name`);
+        assert.equal(other.type, input.type, `${name}.${input.name} type`);
+        // An indexed flag that disagrees moves the value between topics and
+        // data, so decoding would read the wrong bytes.
+        assert.equal(other.indexed ?? false, input.indexed, `${name}.${input.name} indexed`);
+      }
+    }
+
+    it("declares every vault event with the contract's exact types and indexed flags", () => {
       for (const mine of VAULT_EVENTS_ABI) {
-        const theirs = contractEvents.get(mine.name);
-        assert.ok(theirs !== undefined, `${mine.name} is not an event on SettlementVault`);
-        assert.equal(theirs.length, mine.inputs.length, `${mine.name} input count`);
-        for (const [index, input] of mine.inputs.entries()) {
-          const other: AbiInput = theirs[index]!;
-          assert.equal(other.name, input.name, `${mine.name}.${input.name} name`);
-          assert.equal(other.type, input.type, `${mine.name}.${input.name} type`);
-          // An indexed flag that disagrees moves the value between topics and
-          // data, so decoding would read the wrong bytes.
-          assert.equal(
-            other.indexed ?? false,
-            input.indexed,
-            `${mine.name}.${input.name} indexed`,
-          );
-        }
+        assertEventMatches(mine.name, mine.inputs);
+      }
+    });
+
+    it("declares IntentConsumed with the contract's exact types and indexed flags", () => {
+      for (const mine of INTENT_EVENTS_ABI) {
+        assertEventMatches(mine.name, mine.inputs);
       }
     });
 
     it("leaves out only events that name no order", () => {
-      const declared = new Set<string>(VAULT_EVENTS_ABI.map((entry) => entry.name));
+      const declared = new Set<string>([
+        ...VAULT_EVENTS_ABI.map((entry) => entry.name),
+        ...INTENT_EVENTS_ABI.map((entry) => entry.name),
+      ]);
       const omitted = [...contractEvents.keys()].filter((name) => !declared.has(name)).sort();
       assert.deepEqual(omitted, [
         "AttestorUpdated",

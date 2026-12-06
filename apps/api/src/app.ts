@@ -1,12 +1,14 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type { Pool } from "pg";
+import type { Address } from "@payblo/shared";
 import { ProtocolError, amountToDecimalString } from "@payblo/shared";
 import { RateLimiter, authenticate } from "./auth.ts";
+import { peekCursor } from "./chain/observer.ts";
 import type { ApiCaller, PersistenceConfig } from "./config.ts";
 import { DatabaseError, checkSchemaCurrent } from "./db.ts";
 import { IdempotencyConflictError, type IntentRequest, createIntent } from "./intents.ts";
 import { countJobsByState } from "./jobs.ts";
-import { readOrderView } from "./orders.ts";
+import { countUnresolvedObservations, readOrderView } from "./orders.ts";
 
 export type HealthResponse = {
   status: "ok";
@@ -16,6 +18,12 @@ export type HealthResponse = {
 export type ApiDeps = {
   pool: Pool;
   config: PersistenceConfig;
+  /**
+   * Vault the chain observer is reading, for readiness reporting only.
+   * Absent when no vault is configured, exactly as openChain reports in
+   * server.ts.
+   */
+  chain?: { chainId: bigint; vaultAddress: Address };
 };
 
 /** A request body larger than this is rejected before it is parsed. */
@@ -120,10 +128,14 @@ function admit(
  *
  * Inputs:
  *   options.logger - When true, Fastify writes request logs.
- *   options.deps - Pool and settings. When omitted, only GET /healthz and
- *   GET /readyz are registered and readiness reports that no database is
- *   configured. The persistent routes are not served at all, so they cannot
- *   answer with a fake success.
+ *   options.deps - Pool, settings, and optionally the vault being observed.
+ *   When omitted, only GET /healthz and GET /readyz are registered and
+ *   readiness reports that no database is configured. The persistent routes
+ *   are not served at all, so they cannot answer with a fake success. When
+ *   deps.chain is also given, a ready response includes the observer's last
+ *   scanned block and when it last advanced, alongside the count of logs
+ *   recorded to unresolved_observations, so a caller can see observer lag and
+ *   unresolved reconciliation work without querying the database directly.
  *
  * Returns:
  *   A Fastify instance with the routes its dependencies allow.
@@ -156,7 +168,25 @@ export function buildApp(
           pendingMigrations: schema.pendingMigrations,
         });
       }
-      return reply.code(200).send({ status: "ready", jobs: await countJobsByState(deps.pool) });
+      const unresolvedObservations = await countUnresolvedObservations(deps.pool);
+      const cursor =
+        deps.chain === undefined
+          ? null
+          : await peekCursor(deps.pool, deps.chain.chainId, deps.chain.vaultAddress);
+      return reply.code(200).send({
+        status: "ready",
+        jobs: await countJobsByState(deps.pool),
+        unresolvedObservations,
+        observer:
+          deps.chain === undefined
+            ? null
+            : {
+                chainId: deps.chain.chainId.toString(),
+                vaultAddress: deps.chain.vaultAddress,
+                lastScannedBlock: cursor === null ? null : cursor.lastScannedBlock.toString(),
+                lastAdvancedAt: cursor === null ? null : cursor.updatedAt.toISOString(),
+              },
+      });
     } catch {
       // The reason is deliberately generic. A probe must not publish the
       // database host or the driver's message.

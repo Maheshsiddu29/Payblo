@@ -18,6 +18,11 @@ export type ChainObservation = {
   chainId: bigint;
   txHash: Bytes32;
   logIndex: number;
+  /** Block the log is in. Used to order observations and reject stale ones. */
+  blockNumber: bigint;
+  blockHash: Bytes32;
+  /** Index of the transaction inside its block. Part of the ordering key. */
+  txIndex: number;
   kind: string;
   orderId: Bytes32;
   intentId: Bytes32;
@@ -29,6 +34,14 @@ export type ChainObservation = {
   providerRefHash: Bytes32 | null;
   providerStatus: ProviderStatus;
   terminalFailureVerified: boolean;
+  /** False when this event's own args do not name an attempt; the stored value stays. */
+  setsAttempt: boolean;
+  /** False when this event's own args do not name a settler; the stored value stays. */
+  setsSettler: boolean;
+  /** False when this event's own args do not name a provider ref; the stored value stays. */
+  setsProviderRefHash: boolean;
+  /** True for the events that mark progress on a specific attempt. */
+  recordsAttempt: boolean;
 };
 
 export type OrderProjection = {
@@ -102,12 +115,37 @@ export class DuplicateAttemptError extends Error {
 }
 
 /**
+ * Raised when an observation's owner, intent, chain or vault does not match
+ * what is already recorded for that order id.
+ *
+ * Inputs:
+ *   orderId - Order the mismatched observation named.
+ *
+ * Returns:
+ *   An Error named OrderIdentityMismatchError.
+ *
+ * Errors: None.
+ */
+export class OrderIdentityMismatchError extends Error {
+  constructor(orderId: string) {
+    super(
+      `Observation for order ${orderId} does not match its recorded owner, intent, chain, or vault`,
+    );
+    this.name = "OrderIdentityMismatchError";
+  }
+}
+
+/**
  * Applies one observed chain effect to the order projection.
  *
  * The chain receipt is inserted first. If that log was already recorded the
  * call stops and reports applied: false, so re-reading a block cannot move
- * the projection twice or overwrite newer state with older state. The caller
- * is responsible for supplying observations in chain order.
+ * the projection twice. The order row then only ever moves forward: its
+ * block number, transaction index and log index are a high-water mark, and
+ * an observation whose position is not strictly after that mark is left
+ * unapplied rather than overwriting newer state with older state. A field an
+ * event's own args do not name (observation.setsSettler and friends) is left
+ * exactly as stored, matching what the vault's own function body did to it.
  *
  * Inputs:
  *   client - Client inside an open transaction. The receipt and the order
@@ -115,13 +153,18 @@ export class DuplicateAttemptError extends Error {
  *   observation - Order state as read from the vault, plus the log it came from.
  *
  * Returns:
- *   applied - False when this log had already been recorded.
+ *   applied - False when this log had already been recorded, or when its
+ *   block position is not after what is already applied for this order.
  *
  * Errors:
  *   ProtocolError INVALID_ADDRESS - If an id or address has the wrong width.
  *   ProtocolError AMOUNT_OVERFLOW - If an amount is out of uint256 range.
- *   Error - If the intent referenced does not exist, since an order must
- *   belong to an authorization this API recorded.
+ *   ProtocolError INVALID_POLICY - If logIndex or txIndex is not a
+ *   non-negative integer.
+ *   OrderIdentityMismatchError - If this order id is already recorded under
+ *   a different owner, intent, chain, or vault.
+ *   ProtocolError DUPLICATE_PROVIDER_REF - If recording this attempt would
+ *   reuse a provider reference already bound to a different order or attempt.
  */
 export async function applyChainObservation(
   client: PoolClient,
@@ -131,6 +174,7 @@ export async function applyChainObservation(
   const intentId = parseBytes32(observation.intentId);
   const ownerAddress = parseAddress(observation.ownerAddress);
   const vaultAddress = parseAddress(observation.vaultAddress);
+  const blockHash = parseBytes32(observation.blockHash);
   const settler =
     observation.settlerAddress === null ? null : parseAddress(observation.settlerAddress);
   const providerRefHash =
@@ -139,35 +183,60 @@ export async function applyChainObservation(
   if (observation.logIndex < 0 || !Number.isInteger(observation.logIndex)) {
     throw new ProtocolError(ProtocolCode.INVALID_POLICY, "logIndex must be a non-negative integer");
   }
+  if (observation.txIndex < 0 || !Number.isInteger(observation.txIndex)) {
+    throw new ProtocolError(ProtocolCode.INVALID_POLICY, "txIndex must be a non-negative integer");
+  }
 
-  // The order row has to exist before the receipt can reference it, but the
-  // receipt is what makes the application idempotent. Insert the order first
-  // with ON CONFLICT, then let the receipt decide whether to keep the update.
-  await client.query(
-    `INSERT INTO orders (
-       order_id, intent_id, owner_address, state, attempt, settler_address,
-       provider_ref_hash, provider_status, terminal_failure_verified,
-       chain_id, vault_address, observed_at
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, now())
-     ON CONFLICT (order_id) DO NOTHING`,
-    [
-      orderId,
-      intentId,
-      ownerAddress,
-      observation.state,
-      amountToDecimalString(observation.attempt),
-      settler,
-      providerRefHash,
-      observation.providerStatus,
-      observation.terminalFailureVerified,
-      amountToDecimalString(observation.chainId),
-      vaultAddress,
-    ],
+  const existing = await client.query<{
+    intent_id: string;
+    owner_address: string;
+    chain_id: string;
+    vault_address: string;
+  }>(
+    `SELECT intent_id, owner_address, chain_id::text AS chain_id, vault_address
+       FROM orders WHERE order_id = $1`,
+    [orderId],
   );
+  const existingRow = existing.rows[0];
+  if (existingRow !== undefined) {
+    if (
+      existingRow.intent_id !== intentId ||
+      existingRow.owner_address !== ownerAddress ||
+      existingRow.chain_id !== amountToDecimalString(observation.chainId) ||
+      existingRow.vault_address !== vaultAddress
+    ) {
+      throw new OrderIdentityMismatchError(orderId);
+    }
+  } else {
+    // The high-water mark columns are left to their defaults, which sit
+    // strictly before any real block position, so the update below always
+    // applies even for this order's very first observation.
+    await client.query(
+      `INSERT INTO orders (
+         order_id, intent_id, owner_address, state, attempt, settler_address,
+         provider_ref_hash, provider_status, terminal_failure_verified,
+         chain_id, vault_address, observed_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, now())
+       ON CONFLICT (order_id) DO NOTHING`,
+      [
+        orderId,
+        intentId,
+        ownerAddress,
+        observation.state,
+        amountToDecimalString(observation.attempt),
+        settler,
+        providerRefHash,
+        observation.providerStatus,
+        observation.terminalFailureVerified,
+        amountToDecimalString(observation.chainId),
+        vaultAddress,
+      ],
+    );
+  }
 
   const receipt = await client.query(
-    `INSERT INTO chain_receipts (chain_id, tx_hash, log_index, order_id, kind)
-     VALUES ($1,$2,$3,$4,$5)
+    `INSERT INTO chain_receipts (chain_id, tx_hash, log_index, order_id, kind, block_number, block_hash, tx_index)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
      ON CONFLICT (chain_id, tx_hash, log_index) DO NOTHING`,
     [
       amountToDecimalString(observation.chainId),
@@ -175,6 +244,9 @@ export async function applyChainObservation(
       observation.logIndex,
       orderId,
       observation.kind,
+      amountToDecimalString(observation.blockNumber),
+      blockHash,
+      observation.txIndex,
     ],
   );
 
@@ -182,11 +254,21 @@ export async function applyChainObservation(
     return { applied: false };
   }
 
-  await client.query(
+  const updated = await client.query<{ settler_address: string | null; attempt: string }>(
     `UPDATE orders
-        SET state = $2, attempt = $3, settler_address = $4, provider_ref_hash = $5,
-            provider_status = $6, terminal_failure_verified = $7, observed_at = now()
-      WHERE order_id = $1`,
+        SET state = $2,
+            attempt = CASE WHEN $8 THEN $3 ELSE attempt END,
+            settler_address = CASE WHEN $9 THEN $4 ELSE settler_address END,
+            provider_ref_hash = CASE WHEN $10 THEN $5 ELSE provider_ref_hash END,
+            provider_status = $6,
+            terminal_failure_verified = $7,
+            last_block_number = $11,
+            last_tx_index = $12,
+            last_log_index = $13,
+            observed_at = now()
+      WHERE order_id = $1
+        AND (last_block_number, last_tx_index, last_log_index) < ($11, $12, $13)
+      RETURNING settler_address, attempt::text AS attempt`,
     [
       orderId,
       observation.state,
@@ -195,12 +277,119 @@ export async function applyChainObservation(
       providerRefHash,
       observation.providerStatus,
       observation.terminalFailureVerified,
+      observation.setsAttempt,
+      observation.setsSettler,
+      observation.setsProviderRefHash,
+      amountToDecimalString(observation.blockNumber),
+      observation.txIndex,
+      observation.logIndex,
     ],
   );
+
+  const updatedRow = updated.rows[0];
+  if (updatedRow === undefined) {
+    // The log is newly recorded, but its block position is not after what is
+    // already applied for this order: a stale or out-of-order replay.
+    return { applied: false };
+  }
+
+  if (observation.recordsAttempt && updatedRow.settler_address !== null) {
+    try {
+      await client.query(
+        `INSERT INTO attempts (order_id, attempt_number, settler_address, provider_ref_hash, provider_status)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (order_id, attempt_number) DO UPDATE
+           SET settler_address = EXCLUDED.settler_address,
+               provider_ref_hash = COALESCE(EXCLUDED.provider_ref_hash, attempts.provider_ref_hash),
+               provider_status = EXCLUDED.provider_status`,
+        [
+          orderId,
+          updatedRow.attempt,
+          updatedRow.settler_address,
+          providerRefHash,
+          observation.providerStatus,
+        ],
+      );
+    } catch (error) {
+      if (isUniqueViolation(error, "attempts_provider_ref_hash")) {
+        throw new ProtocolError(
+          ProtocolCode.DUPLICATE_PROVIDER_REF,
+          "Provider reference was already used",
+        );
+      }
+      throw error;
+    }
+  }
 
   await client.query("UPDATE intents SET state = 'ORDER_OPEN' WHERE intent_id = $1", [intentId]);
 
   return { applied: true };
+}
+
+/**
+ * Records a vault log the observer could not safely apply.
+ *
+ * The cursor still advances past a log like this, because it is already in
+ * chain history and will not change; this is the durable reconciliation
+ * trail so that choice is never silent. Idempotent against a re-scan of the
+ * same range.
+ *
+ * Inputs:
+ *   client - Client inside an open transaction, or the pool.
+ *   observation.chainId - Chain the log came from.
+ *   observation.txHash - Transaction the log is in.
+ *   observation.logIndex - Index of the log in that transaction.
+ *   observation.kind - Event name, when it decoded to a known one.
+ *   observation.orderId - Order the log named, when it named one.
+ *   observation.reason - Why it could not be applied.
+ *
+ * Returns: nothing.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function recordUnresolvedObservation(
+  client: Pool | PoolClient,
+  observation: {
+    chainId: bigint;
+    txHash: Bytes32;
+    logIndex: number;
+    kind: string;
+    orderId?: Bytes32 | null;
+    reason: string;
+  },
+): Promise<void> {
+  await client.query(
+    `INSERT INTO unresolved_observations (chain_id, tx_hash, log_index, kind, order_id, reason)
+     VALUES ($1,$2,$3,$4,$5,$6)
+     ON CONFLICT (chain_id, tx_hash, log_index) DO NOTHING`,
+    [
+      amountToDecimalString(observation.chainId),
+      parseBytes32(observation.txHash),
+      observation.logIndex,
+      observation.kind,
+      observation.orderId == null ? null : parseBytes32(observation.orderId),
+      observation.reason,
+    ],
+  );
+}
+
+/**
+ * Counts observations still waiting on reconciliation.
+ *
+ * Inputs:
+ *   pool - Open connection pool.
+ *
+ * Returns:
+ *   The number of rows in unresolved_observations. Zero means the observer
+ *   has not seen a log it could not apply.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function countUnresolvedObservations(pool: Pool): Promise<number> {
+  const result = await pool.query<{ total: string }>(
+    "SELECT count(*)::text AS total FROM unresolved_observations",
+  );
+  return Number(result.rows[0]?.total ?? "0");
 }
 
 /**

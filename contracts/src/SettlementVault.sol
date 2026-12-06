@@ -77,6 +77,13 @@ contract SettlementVault is ISettlementVault, PaybloEIP712, Ownable, Pausable, R
     mapping(address settler => mapping(uint256 nonce => bool used)) public usedNonce;
     mapping(bytes32 providerRefHash => bool used) public usedProviderRef;
 
+    /// @notice Intent ids already consumed into an order, scoped per owner.
+    /// @dev An intent id is unique to the owner who authorized it, so two owners cannot
+    ///      collide on the same value. This is the exact on-chain link between an intent
+    ///      and the order it created; off-chain code must read it from IntentConsumed
+    ///      rather than guess it from owner and amount.
+    mapping(address owner => mapping(bytes32 intentId => bool consumed)) public consumedIntent;
+
     uint256 private _orderNonce;
 
     /// @notice An address argument was zero.
@@ -95,6 +102,14 @@ contract SettlementVault is ISettlementVault, PaybloEIP712, Ownable, Pausable, R
 
     /// @notice The quote commitment does not match the order.
     error CommitmentMismatch();
+
+    /// @notice An intent id was zero.
+    error ZeroIntentId();
+
+    /// @notice This owner already consumed this intent id into an order.
+    /// @param owner Customer who owns the intent.
+    /// @param intentId Rejected intent id.
+    error IntentAlreadyConsumed(address owner, bytes32 intentId);
 
     /// @notice The quote token is not this vault's settlement token.
     error AssetMismatch();
@@ -158,6 +173,11 @@ contract SettlementVault is ISettlementVault, PaybloEIP712, Ownable, Pausable, R
     /// @param owner Customer.
     /// @param maxDebitUsdc Locked native token units.
     event OrderCreated(bytes32 indexed orderId, address indexed owner, uint256 maxDebitUsdc);
+
+    /// @notice An intent id was consumed into a new order. The exact, non-heuristic link.
+    /// @param intentId Intent id from the customer's authorization.
+    /// @param orderId Order it created.
+    event IntentConsumed(bytes32 indexed intentId, bytes32 indexed orderId);
 
     /// @notice A quote was assigned and principal was reserved as bond.
     /// @param orderId Order id.
@@ -296,6 +316,10 @@ contract SettlementVault is ISettlementVault, PaybloEIP712, Ownable, Pausable, R
         returns (bytes32 orderId)
     {
         if (intent.owner != msg.sender) revert NotOwner(msg.sender);
+        if (intent.intentId == bytes32(0)) revert ZeroIntentId();
+        if (consumedIntent[msg.sender][intent.intentId]) {
+            revert IntentAlreadyConsumed(msg.sender, intent.intentId);
+        }
         if (intent.settlementAsset != address(settlementToken)) revert AssetMismatch();
         if (intent.recipientCommitment == bytes32(0)) revert CommitmentMismatch();
         if (intent.maxDebitUsdc == 0) revert BudgetExceeded(0, 0);
@@ -304,6 +328,7 @@ contract SettlementVault is ISettlementVault, PaybloEIP712, Ownable, Pausable, R
         if (availableBalance[msg.sender] < intent.maxDebitUsdc) {
             revert BudgetExceeded(intent.maxDebitUsdc, availableBalance[msg.sender]);
         }
+        consumedIntent[msg.sender][intent.intentId] = true;
         availableBalance[msg.sender] -= intent.maxDebitUsdc;
         lockedBalance[msg.sender] += intent.maxDebitUsdc;
         _orderNonce += 1;
@@ -323,6 +348,7 @@ contract SettlementVault is ISettlementVault, PaybloEIP712, Ownable, Pausable, R
             failureVerified: false
         });
         emit OrderCreated(orderId, msg.sender, intent.maxDebitUsdc);
+        emit IntentConsumed(intent.intentId, orderId);
     }
 
     /// @inheritdoc ISettlementVault

@@ -81,11 +81,17 @@ The recipient commitment is
 ```
 keccak256(abi.encode(
   keccak256("Payblo.Recipient.v1"),
-  orderId,
+  intentId,
   keccak256(bytes(normalizedRecipient)),
   salt
 ))
 ```
+
+It is bound to `intentId`, not an order id: `SettlementVault.createAndLockOrder`
+derives the order id from a private nonce and returns it only once the order
+already exists, so no order id is available when the customer has to supply
+this value. `intentId` is one-to-one with the order it is consumed into, so
+the binding is still unique.
 
 Normalization is Unicode NFC, trim, then lowercase. `salt` is 32 non-zero
 random bytes. The raw recipient and the salt stay off chain. No protocol

@@ -95,7 +95,23 @@ async function start(): Promise<void> {
     const deps = await openPersistence();
     pool = deps?.pool;
 
-    app = buildApp({ logger: true, deps: deps ?? undefined });
+    // Read synchronously here, ahead of openChain's RPC-verified client, so
+    // /readyz can report the observed vault even before that connection is
+    // confirmed.
+    const chainConfig = loadChainConfig();
+    app = buildApp({
+      logger: true,
+      deps:
+        deps === null
+          ? undefined
+          : {
+              ...deps,
+              chain:
+                chainConfig === null
+                  ? undefined
+                  : { chainId: chainConfig.chainId, vaultAddress: chainConfig.vaultAddress },
+            },
+    });
 
     if (deps === null) {
       app.log.warn(

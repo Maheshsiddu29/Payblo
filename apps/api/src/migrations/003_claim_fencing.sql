@@ -12,6 +12,32 @@
 -- present the token it was given, so a stale worker's writes match no row.
 -- It exists exactly when the job is CLAIMED, which the extended constraint
 -- enforces alongside the lease columns.
+--
+-- This migration requires a drained queue: no row may be CLAIMED when it
+-- runs, whether or not its effect has started. A CLAIMED-but-not-started job
+-- could not safely be guessed back to PENDING here, because a worker could be
+-- about to call markEffectStarted at the exact moment of migration, a race
+-- this statement cannot see; and an effect-started job must never be
+-- auto-replayed, which rules out silently guessing it forward too. Requiring
+-- zero CLAIMED rows avoids both: stop issuing new claims, let every
+-- outstanding lease expire and be swept back to PENDING or
+-- NEEDS_RECONCILIATION by the lease recovery already in place, and only then
+-- run this migration. The check below fails loudly and before any schema
+-- change if that has not happened, rather than letting the ADD CONSTRAINT at
+-- the end fail with a bare constraint-violation message.
+DO $$
+DECLARE
+  claimed_count INTEGER;
+BEGIN
+  SELECT count(*) INTO claimed_count FROM jobs WHERE state = 'CLAIMED';
+  IF claimed_count > 0 THEN
+    RAISE EXCEPTION
+      'Migration 003_claim_fencing requires a drained queue: % job(s) are '
+      'still CLAIMED. Stop all workers, wait for lease recovery to return or '
+      'quarantine every claim, and re-run this migration once the jobs '
+      'table has no CLAIMED row.', claimed_count;
+  END IF;
+END $$;
 
 ALTER TABLE jobs ADD COLUMN claim_token UUID;
 
