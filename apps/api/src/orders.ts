@@ -729,3 +729,38 @@ export async function listOrderAttemptsByState(
     attempt: amountFromDecimalString(row.attempt),
   }));
 }
+
+/**
+ * Finds the order and attempt a provider reference is bound to.
+ *
+ * Reads attempts.provider_ref_hash, which the observer fills from
+ * PaymentInitiated. A webhook arriving before the observer has applied that
+ * event finds nothing here; RECONCILE_ATTEMPT's ticker still covers the
+ * order, so that is a delay, not a loss.
+ *
+ * Inputs:
+ *   client - Client inside an open transaction, or the pool.
+ *   providerRefHash - Reference hash, from providerRefHashFor.
+ *
+ * Returns:
+ *   The order and attempt, or null when no attempt carries that reference.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function findAttemptByProviderRef(
+  client: Pool | PoolClient,
+  providerRefHash: Bytes32,
+): Promise<{ orderId: Bytes32; attempt: bigint } | null> {
+  const result = await client.query<{ order_id: string; attempt_number: string }>(
+    `SELECT order_id, attempt_number::text AS attempt_number
+       FROM attempts
+      WHERE provider_ref_hash = $1`,
+    [parseBytes32(providerRefHash)],
+  );
+  const row = result.rows[0];
+  if (row === undefined) return null;
+  return {
+    orderId: parseBytes32(row.order_id),
+    attempt: amountFromDecimalString(row.attempt_number),
+  };
+}

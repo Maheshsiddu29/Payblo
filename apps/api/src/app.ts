@@ -1,7 +1,14 @@
+import { createHash } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type { Pool } from "pg";
 import type { Account, Chain, PublicClient, Transport, WalletClient } from "viem";
-import { type Address, assertSignatureShape, quoteFromJson } from "@payblo/shared";
+import {
+  type Address,
+  type Bytes32,
+  ProviderStatus,
+  assertSignatureShape,
+  quoteFromJson,
+} from "@payblo/shared";
 import { ProtocolError, amountToDecimalString } from "@payblo/shared";
 import { RateLimiter, authenticate } from "./auth.ts";
 import { peekCursor } from "./chain/observer.ts";
@@ -11,7 +18,18 @@ import type { ApiCaller, PersistenceConfig } from "./config.ts";
 import { DatabaseError, checkSchemaCurrent } from "./db.ts";
 import { IdempotencyConflictError, type IntentRequest, createIntent } from "./intents.ts";
 import { JobKind, countJobsByState, enqueueJob } from "./jobs.ts";
-import { countUnresolvedObservations, readOrderView } from "./orders.ts";
+import {
+  countUnresolvedObservations,
+  findAttemptByProviderRef,
+  readOrderView,
+  recordProviderEvent,
+} from "./orders.ts";
+import {
+  type CashfreeClient,
+  mapClaimedStatus,
+  providerRefHashFor,
+  verifyCashfreeWebhook,
+} from "./providers/cashfree.ts";
 import { DuplicateQuoteError, recordQuote } from "./quotes.ts";
 
 export type HealthResponse = {
@@ -29,9 +47,11 @@ export type ApiDeps = {
    */
   chain?: { chainId: bigint; vaultAddress: Address };
   /**
-   * What POST /quotes/assign needs to relay an assignment on chain: the
-   * coordinator-bound clients that send it and wait for the receipt, and the
-   * vault it targets. Absent exactly when EX04's payout settings are not
+   * What POST /quotes/assign and POST /webhooks/payout need: the
+   * coordinator-bound clients that send an assignment and wait for its
+   * receipt, the vault it targets, which provider is configured, and the
+   * secret its webhooks are signed with (null in simulator mode, which has
+   * no webhooks). Absent exactly when EX04's payout settings are not
    * configured.
    */
   payout?: {
@@ -39,6 +59,8 @@ export type ApiDeps = {
     publicClient: PublicClient;
     chainId: bigint;
     vaultAddress: Address;
+    provider: CashfreeClient["provider"];
+    webhookSecret: string | null;
   };
 };
 
@@ -199,6 +221,7 @@ export function buildApp(
         status: "ready",
         jobs: await countJobsByState(deps.pool),
         unresolvedObservations,
+        payoutProvider: deps.payout === undefined ? null : deps.payout.provider,
         observer:
           deps.chain === undefined
             ? null
@@ -250,6 +273,9 @@ export function buildApp(
       // its retry created anything without authorizing a second payout.
       return reply.code(replayed ? 200 : 201).send({
         intentId: record.intentId,
+        // The vault requires msg.sender to be this address when the intent is
+        // locked, so a client needs it to refuse locking from another wallet.
+        ownerAddress: record.ownerAddress,
         orderId: record.orderId,
         state: record.state,
         recipientCommitment: record.recipientCommitment,
@@ -395,6 +421,92 @@ export function buildApp(
       }
       return reply.code(mapped.statusCode).send(mapped.body);
     }
+  });
+
+  app.register(async (scope) => {
+    // The signature covers the exact bytes Cashfree sent, so this route must
+    // see them before any JSON parsing. The parser is scoped to this plugin;
+    // every other route keeps Fastify's own JSON parser.
+    scope.addContentTypeParser(
+      "application/json",
+      { parseAs: "string" },
+      (_request, body, done) => done(null, body),
+    );
+
+    scope.post("/webhooks/payout", async (request, reply) => {
+      const payout = deps.payout;
+      if (payout === undefined || payout.webhookSecret === null) {
+        return reply
+          .code(503)
+          .send({ error: "WEBHOOK_NOT_CONFIGURED", message: "No sandbox webhook secret is configured" });
+      }
+      const rawBody = request.body;
+      const timestamp = request.headers["x-webhook-timestamp"];
+      const signature = request.headers["x-webhook-signature"];
+      if (
+        typeof rawBody !== "string" ||
+        typeof timestamp !== "string" ||
+        typeof signature !== "string" ||
+        !verifyCashfreeWebhook(payout.webhookSecret, rawBody, timestamp, signature)
+      ) {
+        return reply
+          .code(401)
+          .send({ error: "INVALID_SIGNATURE", message: "The webhook signature did not verify" });
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        return reply.code(400).send({ error: "INVALID_BODY", message: "The body is not JSON" });
+      }
+      const envelope = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<
+        string,
+        unknown
+      >;
+      const data = (
+        typeof envelope.data === "object" && envelope.data !== null ? envelope.data : envelope
+      ) as Record<string, unknown>;
+      const transferId = data.transfer_id;
+      if (typeof transferId !== "string" || transferId.trim().length === 0) {
+        return reply
+          .code(400)
+          .send({ error: "INVALID_BODY", message: "transfer_id is required" });
+      }
+
+      try {
+        // Keyed on the digest of the exact body, so a redelivered webhook is
+        // a no-op. The claimed status is recorded as evidence only: nothing
+        // here settles or fails an order. RECONCILE_ATTEMPT reads the status
+        // from the provider itself before anything is attested.
+        const bodyDigest = `0x${createHash("sha256").update(rawBody, "utf8").digest("hex")}` as Bytes32;
+        const providerRefHash = providerRefHashFor(payout.provider, transferId);
+        await recordProviderEvent(deps.pool, {
+          provider: payout.provider,
+          providerEventId: `webhook:${bodyDigest}`,
+          providerRefHash,
+          providerStatus:
+            typeof data.status === "string" ? mapClaimedStatus(data.status) : ProviderStatus.UNKNOWN,
+          payloadDigest: bodyDigest,
+        });
+        const attempt = await findAttemptByProviderRef(deps.pool, providerRefHash);
+        if (attempt !== null) {
+          await enqueueJob(deps.pool, {
+            kind: JobKind.RECONCILE_ATTEMPT,
+            dedupeKey: `reconcile-webhook:${bodyDigest}`,
+            orderId: attempt.orderId,
+            attemptNumber: attempt.attempt,
+          });
+        }
+        return reply.code(200).send({ received: true, reconcileQueued: attempt !== null });
+      } catch (error) {
+        const mapped = toErrorResponse(error);
+        if (mapped.statusCode === 500) {
+          request.log.error(error);
+        }
+        return reply.code(mapped.statusCode).send(mapped.body);
+      }
+    });
   });
 
   return app;

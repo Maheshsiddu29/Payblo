@@ -2,19 +2,29 @@ import type { Pool } from "pg";
 import { createPublicClient, createWalletClient, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { type ApiDeps, buildApp } from "./app.ts";
-import { type ChainConfig, loadChainConfig, loadConfig, loadPayoutConfig, loadPersistenceConfig } from "./config.ts";
+import {
+  type ChainConfig,
+  loadChainConfig,
+  loadConfig,
+  loadHcsConfig,
+  loadPayoutConfig,
+  loadPersistenceConfig,
+} from "./config.ts";
+import { createHcsTransport } from "./chain/hcs.ts";
 import { createPool, runMigrations } from "./db.ts";
 import { createVerifiedClient } from "./dex/client.ts";
 import {
   type ChainDeps,
   type PayoutDeps,
   OBSERVE_INTERVAL_MS,
+  PUBLISH_INTERVAL_MS,
   RECONCILE_INTERVAL_MS,
   buildHandlers,
   enqueueObservation,
+  enqueuePublish,
   enqueueReconciliationTick,
 } from "./handlers.ts";
-import { createCashfreeClient } from "./providers/cashfree.ts";
+import { createCashfreeClient, createCashfreeSimulator } from "./providers/cashfree.ts";
 import { recoverOnStart, startWorker } from "./worker.ts";
 
 /**
@@ -48,18 +58,23 @@ async function openChain(): Promise<ChainDeps | null> {
  *   chainConfig - The vault's chain settings, already read for /readyz.
  *   Reused here rather than reloaded, so both reflect the same read of the
  *   environment. Reads COORDINATOR_PRIVATE_KEY, ATTESTOR_PRIVATE_KEY,
- *   CASHFREE_BASE_URL, CASHFREE_CLIENT_ID and CASHFREE_CLIENT_SECRET from
- *   the environment.
+ *   CASHFREE_MODE and, in sandbox mode, CASHFREE_BASE_URL,
+ *   CASHFREE_CLIENT_ID and CASHFREE_CLIENT_SECRET from the environment.
  *
  * Returns:
- *   The payout dependencies, or null when EX04 is not configured.
+ *   payout - The handlers' dependencies.
+ *   webhookSecret - The secret sandbox webhooks are signed with, or null in
+ *   simulator mode, which has no webhooks.
+ *   Null when EX04 is not configured.
  *
  * Errors:
  *   Error - If some payout settings are present but any is missing or
  *   invalid, or if they are set without a vault configured at all: EX04 has
  *   nothing to relay against without one.
  */
-function openPayout(chainConfig: ChainConfig | null): PayoutDeps | null {
+function openPayout(
+  chainConfig: ChainConfig | null,
+): { payout: PayoutDeps; webhookSecret: string | null } | null {
   const payoutConfig = loadPayoutConfig();
   if (payoutConfig === null) return null;
   if (chainConfig === null) {
@@ -69,14 +84,21 @@ function openPayout(chainConfig: ChainConfig | null): PayoutDeps | null {
   }
   const coordinatorAccount = privateKeyToAccount(payoutConfig.coordinatorPrivateKey);
   const transport = http(chainConfig.rpcUrl);
+  const cashfreeClient =
+    payoutConfig.cashfree === null
+      ? createCashfreeSimulator()
+      : createCashfreeClient(payoutConfig.cashfree, fetch);
   return {
-    walletClient: createWalletClient({ account: coordinatorAccount, transport }),
-    publicClient: createPublicClient({ transport }),
-    attestorPrivateKey: payoutConfig.attestorPrivateKey,
-    attestorAddress: privateKeyToAccount(payoutConfig.attestorPrivateKey).address,
-    cashfreeClient: createCashfreeClient(payoutConfig.cashfree, fetch),
-    chainId: chainConfig.chainId,
-    vaultAddress: chainConfig.vaultAddress,
+    payout: {
+      walletClient: createWalletClient({ account: coordinatorAccount, transport }),
+      publicClient: createPublicClient({ transport }),
+      attestorPrivateKey: payoutConfig.attestorPrivateKey,
+      attestorAddress: privateKeyToAccount(payoutConfig.attestorPrivateKey).address,
+      cashfreeClient,
+      chainId: chainConfig.chainId,
+      vaultAddress: chainConfig.vaultAddress,
+    },
+    webhookSecret: payoutConfig.cashfree === null ? null : payoutConfig.cashfree.clientSecret,
   };
 }
 
@@ -135,6 +157,7 @@ async function start(): Promise<void> {
   let worker: { stop: () => Promise<void> } | undefined;
   let observeTimer: NodeJS.Timeout | undefined;
   let reconcileTimer: NodeJS.Timeout | undefined;
+  let publishTimer: NodeJS.Timeout | undefined;
 
   try {
     const config = loadConfig();
@@ -146,7 +169,8 @@ async function start(): Promise<void> {
     // confirmed. openPayout is synchronous too: it only builds accounts from
     // keys already in the environment, so it carries the same reasoning.
     const chainConfig = loadChainConfig();
-    const payout = openPayout(chainConfig);
+    const opened = openPayout(chainConfig);
+    const payout = opened === null ? null : opened.payout;
     app = buildApp({
       logger: true,
       deps:
@@ -158,7 +182,14 @@ async function start(): Promise<void> {
                 chainConfig === null
                   ? undefined
                   : { chainId: chainConfig.chainId, vaultAddress: chainConfig.vaultAddress },
-              payout: payout ?? undefined,
+              payout:
+                opened === null
+                  ? undefined
+                  : {
+                      ...opened.payout,
+                      provider: opened.payout.cashfreeClient.provider,
+                      webhookSecret: opened.webhookSecret,
+                    },
             },
     });
 
@@ -194,12 +225,28 @@ async function start(): Promise<void> {
         );
       } else {
         app.log.info(
-          { vaultAddress: payout.vaultAddress, attestorAddress: payout.attestorAddress },
-          "Relaying payouts through Cashfree",
+          {
+            vaultAddress: payout.vaultAddress,
+            attestorAddress: payout.attestorAddress,
+            provider: payout.cashfreeClient.provider,
+          },
+          payout.cashfreeClient.provider === "cashfree-simulator"
+            ? "Relaying payouts through the Cashfree SIMULATOR: no sandbox call is made and its evidence is labeled cashfree-simulator"
+            : "Relaying payouts through the Cashfree sandbox",
         );
       }
 
-      worker = startWorker({ ...deps, handlers: buildHandlers(chain, payout) }, 500, (tick) => {
+      const hcsConfig = loadHcsConfig();
+      const hcs = hcsConfig === null ? null : createHcsTransport(hcsConfig);
+      if (hcsConfig === null) {
+        app.log.warn(
+          "No HCS operator or topic configured. PUBLISH_RECEIPT has no handler; outbox receipts stay PENDING until one is.",
+        );
+      } else {
+        app.log.info({ topicId: hcsConfig.topicId }, "Publishing outbox receipts to HCS on Hedera testnet");
+      }
+
+      worker = startWorker({ ...deps, handlers: buildHandlers(chain, payout, hcs) }, 500, (tick) => {
         if (tick.outcome === "failed" || tick.outcome === "error") {
           app?.log.warn(tick, "Worker pass did not succeed");
         }
@@ -235,6 +282,16 @@ async function start(): Promise<void> {
         }, RECONCILE_INTERVAL_MS);
         reconcileTimer.unref();
       }
+
+      if (hcs !== null) {
+        const pollPool = deps.pool;
+        publishTimer = setInterval(() => {
+          void enqueuePublish(pollPool, Date.now()).catch((error: unknown) => {
+            app?.log.warn({ error: String(error) }, "Could not queue a publish job");
+          });
+        }, PUBLISH_INTERVAL_MS);
+        publishTimer.unref();
+      }
     }
 
     await app.listen({ host: config.host, port: config.port });
@@ -246,6 +303,7 @@ async function start(): Promise<void> {
         // a fresh job while it is finishing the one it holds.
         if (observeTimer !== undefined) clearInterval(observeTimer);
         if (reconcileTimer !== undefined) clearInterval(reconcileTimer);
+        if (publishTimer !== undefined) clearInterval(publishTimer);
         await worker?.stop();
         await app?.close();
         await pool?.end();

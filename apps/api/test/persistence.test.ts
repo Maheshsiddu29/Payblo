@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import type { Pool } from "pg";
 import { type Address, type Bytes32, OrderState, ProtocolError, ProviderStatus } from "@payblo/shared";
@@ -33,6 +33,7 @@ import {
   recordUnresolvedObservation,
 } from "../src/orders.ts";
 import { DuplicateQuoteError, recordQuote, readQuote } from "../src/quotes.ts";
+import { providerRefHashFor, transferIdFor } from "../src/providers/cashfree.ts";
 import { readCursor } from "../src/chain/observer.ts";
 import { runOnce } from "../src/worker.ts";
 import type { JobHandler } from "../src/worker.ts";
@@ -242,6 +243,29 @@ function quoteFor(orderId: Bytes32, overrides: Partial<Quote> = {}): { quote: Qu
   return { quote, signature: `0x${"cd".repeat(65)}` };
 }
 
+const WEBHOOK_SECRET = "sandbox-client-secret-for-tests";
+
+/**
+ * Signs a webhook body the way Cashfree does, for the webhook route tests.
+ *
+ * Inputs:
+ *   rawBody - Exact body to send.
+ *   timestamp - Value for x-webhook-timestamp.
+ *
+ * Returns:
+ *   Headers carrying the timestamp and a valid signature.
+ *
+ * Errors: None.
+ */
+function signedWebhookHeaders(rawBody: string, timestamp = "1733450000000"): Record<string, string> {
+  const signature = createHmac("sha256", WEBHOOK_SECRET).update(timestamp + rawBody).digest("base64");
+  return {
+    "content-type": "application/json",
+    "x-webhook-timestamp": timestamp,
+    "x-webhook-signature": signature,
+  };
+}
+
 const QUOTE_SETTLER_KEY = `0x${"ee".repeat(32)}` as `0x${string}`;
 
 /**
@@ -287,12 +311,17 @@ async function signedQuoteFor(
  *
  * Errors: None.
  */
-function fakePayout(domain: { chainId: bigint; vaultAddress: Address }): {
+function fakePayout(
+  domain: { chainId: bigint; vaultAddress: Address },
+  webhookSecret: string | null = WEBHOOK_SECRET,
+): {
   payout: {
     walletClient: WalletClient<Transport, Chain | undefined, Account>;
     publicClient: PublicClient;
     chainId: bigint;
     vaultAddress: Address;
+    provider: "cashfree" | "cashfree-simulator";
+    webhookSecret: string | null;
   };
   sentTransactions: unknown[];
 } {
@@ -307,7 +336,14 @@ function fakePayout(domain: { chainId: bigint; vaultAddress: Address }): {
     waitForTransactionReceipt: async () => ({ status: "success", blockNumber: 7n }),
   } as unknown as PublicClient;
   return {
-    payout: { walletClient, publicClient, chainId: domain.chainId, vaultAddress: domain.vaultAddress },
+    payout: {
+      walletClient,
+      publicClient,
+      chainId: domain.chainId,
+      vaultAddress: domain.vaultAddress,
+      provider: webhookSecret === null ? "cashfree-simulator" : "cashfree",
+      webhookSecret,
+    },
     sentTransactions,
   };
 }
@@ -1362,6 +1398,138 @@ describe("persistence", { skip }, () => {
       // Nothing was relayed or persisted off the back of a forged signature.
       assert.equal(sentTransactions.length, 0);
       assert.equal(await readQuote(pool, orderId, 1n), null);
+    } finally {
+      await app.close();
+    }
+  });
+  it("refuses a payout webhook whose signature does not verify", async () => {
+    const { payout } = fakePayout({ chainId: 296n, vaultAddress: VAULT });
+    const app = buildApp({ deps: { pool, config, payout } });
+    try {
+      const rawBody = JSON.stringify({ data: { transfer_id: "pb_x", status: "SUCCESS" } });
+      const headers = signedWebhookHeaders(rawBody);
+      const response = await app.inject({
+        method: "POST",
+        url: "/webhooks/payout",
+        headers,
+        // Same signature, one byte changed in the body.
+        payload: rawBody.replace("SUCCESS", "SUCCESs"),
+      });
+      assert.equal(response.statusCode, 401);
+      assert.equal(response.json().error, "INVALID_SIGNATURE");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("records a verified webhook once and queues an independent status read for its attempt", async () => {
+    const { intentId, orderId } = await createAssignedOrder();
+    const transferId = transferIdFor(orderId, 1n);
+    const providerRefHash = providerRefHashFor("cashfree", transferId);
+    await withTransaction(pool, (client) =>
+      applyChainObservation(client, {
+        chainId: 296n,
+        txHash: hex32(),
+        logIndex: 0,
+        blockNumber: 3n,
+        blockHash: hex32(),
+        txIndex: 0,
+        kind: "PaymentInitiated",
+        orderId,
+        intentId,
+        ownerAddress: OWNER,
+        vaultAddress: VAULT,
+        state: OrderState.PAYING,
+        attempt: 1n,
+        settlerAddress: null,
+        providerRefHash,
+        providerStatus: ProviderStatus.INITIATED,
+        terminalFailureVerified: false,
+        setsAttempt: true,
+        setsSettler: false,
+        setsProviderRefHash: true,
+        recordsAttempt: true,
+      }),
+    );
+
+    const { payout } = fakePayout({ chainId: 296n, vaultAddress: VAULT });
+    const app = buildApp({ deps: { pool, config, payout } });
+    try {
+      const rawBody = JSON.stringify({
+        type: "TRANSFER_SUCCESS",
+        data: { transfer_id: transferId, cf_transfer_id: "cf-77", status: "SUCCESS" },
+      });
+      const first = await app.inject({
+        method: "POST",
+        url: "/webhooks/payout",
+        headers: signedWebhookHeaders(rawBody),
+        payload: rawBody,
+      });
+      assert.equal(first.statusCode, 200);
+      assert.equal(first.json().reconcileQueued, true);
+
+      // A redelivery of the same webhook changes nothing.
+      const again = await app.inject({
+        method: "POST",
+        url: "/webhooks/payout",
+        headers: signedWebhookHeaders(rawBody),
+        payload: rawBody,
+      });
+      assert.equal(again.statusCode, 200);
+
+      const events = await pool.query<{ total: string }>(
+        "SELECT count(*)::text AS total FROM provider_events WHERE provider_ref_hash = $1",
+        [providerRefHash],
+      );
+      assert.equal(events.rows[0]?.total, "1");
+      const jobs = await pool.query<{ total: string }>(
+        "SELECT count(*)::text AS total FROM jobs WHERE order_id = $1 AND kind = 'RECONCILE_ATTEMPT'",
+        [orderId],
+      );
+      assert.equal(jobs.rows[0]?.total, "1");
+
+      // The webhook's claim alone moved nothing: the order is still PAYING
+      // until RECONCILE_ATTEMPT reads the status from the provider itself.
+      const order = await pool.query<{ state: string }>(
+        "SELECT state FROM orders WHERE order_id = $1",
+        [orderId],
+      );
+      assert.equal(order.rows[0]?.state, "PAYING");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("accepts a verified webhook that arrives before its attempt is observed, without queuing", async () => {
+    const { payout } = fakePayout({ chainId: 296n, vaultAddress: VAULT });
+    const app = buildApp({ deps: { pool, config, payout } });
+    try {
+      const rawBody = JSON.stringify({ data: { transfer_id: transferIdFor(hex32(), 1n), status: "PENDING" } });
+      const response = await app.inject({
+        method: "POST",
+        url: "/webhooks/payout",
+        headers: signedWebhookHeaders(rawBody),
+        payload: rawBody,
+      });
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.json().reconcileQueued, false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("answers 503 to a payout webhook in simulator mode, which has no webhooks", async () => {
+    const { payout } = fakePayout({ chainId: 296n, vaultAddress: VAULT }, null);
+    const app = buildApp({ deps: { pool, config, payout } });
+    try {
+      const rawBody = JSON.stringify({ data: { transfer_id: "pb_x" } });
+      const response = await app.inject({
+        method: "POST",
+        url: "/webhooks/payout",
+        headers: signedWebhookHeaders(rawBody),
+        payload: rawBody,
+      });
+      assert.equal(response.statusCode, 503);
     } finally {
       await app.close();
     }

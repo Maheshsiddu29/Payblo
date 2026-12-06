@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, beforeEach, describe, it } from "node:test";
 import type { Pool } from "pg";
+import { decodeFunctionData } from "viem";
 import type { Account, Chain, PublicClient, Transport, WalletClient } from "viem";
 import { privateKeyToAddress } from "viem/accounts";
 import { type Address, type Bytes32, OrderState, ProviderStatus } from "@payblo/shared";
@@ -13,6 +14,12 @@ import { applyChainObservation } from "../src/orders.ts";
 import { recordQuote } from "../src/quotes.ts";
 import { type PayoutDeps, buildHandlers } from "../src/handlers.ts";
 import { runOnce } from "../src/worker.ts";
+import { VAULT_WRITE_ABI } from "../src/chain/vault.ts";
+import {
+  createCashfreeSimulator,
+  providerRefHashFor,
+  transferIdFor,
+} from "../src/providers/cashfree.ts";
 import type { CashfreeClient, TransferStatus } from "../src/providers/cashfree.ts";
 
 /**
@@ -191,10 +198,14 @@ async function markPaying(orderId: Bytes32, intentId: Bytes32): Promise<void> {
 
 /**
  * Builds a fake wallet client that records every call and always reports a
- * successful receipt, and a matching PayoutDeps around a given CashfreeClient.
+ * successful receipt, a public client whose vault reads report the order as
+ * PAYING under whatever reference markPaymentInitiated last bound (or as
+ * vaultState says), and a matching PayoutDeps around a given CashfreeClient.
  *
  * Inputs:
  *   cashfreeClient - Fake Cashfree the handler under test should call.
+ *   vaultState - Overrides what readOrder reports, to simulate a chain that
+ *   does not agree with what was relayed.
  *
  * Returns:
  *   payout - Dependencies for makeStartPayoutHandler / makeReconcileAttemptHandler.
@@ -202,16 +213,38 @@ async function markPaying(orderId: Bytes32, intentId: Bytes32): Promise<void> {
  *
  * Errors: None.
  */
-function fakePayoutDeps(cashfreeClient: CashfreeClient): { payout: PayoutDeps; sent: unknown[] } {
-  const sent: unknown[] = [];
+function fakePayoutDeps(
+  cashfreeClient: CashfreeClient,
+  vaultState: { stateCode?: number; providerRefHash?: Bytes32 } = {},
+): { payout: PayoutDeps; sent: Array<{ to: Address; data: `0x${string}` }> } {
+  const sent: Array<{ to: Address; data: `0x${string}` }> = [];
+  let boundRef: Bytes32 = `0x${"00".repeat(32)}`;
   const walletClient = {
-    sendTransaction: async (args: unknown) => {
+    sendTransaction: async (args: { to: Address; data: `0x${string}` }) => {
       sent.push(args);
+      const decoded = decodeFunctionData({ abi: VAULT_WRITE_ABI, data: args.data });
+      if (decoded.functionName === "markPaymentInitiated") {
+        boundRef = (decoded.args as readonly unknown[])[2] as Bytes32;
+      }
       return hex32();
     },
   } as unknown as WalletClient<Transport, Chain | undefined, Account>;
   const publicClient = {
     waitForTransactionReceipt: async () => ({ status: "success", blockNumber: 9n }),
+    readContract: async () => ({
+      owner: OWNER,
+      recipientCommitment: hex32(),
+      maxDebitUsdc: 1_000_000n,
+      maxFeeUsdc: 10_000n,
+      minInrPaise: 8_000_000n,
+      deadline: 4_000_000_000n,
+      state: vaultState.stateCode ?? 2,
+      attempt: 1n,
+      settler: SETTLER,
+      providerRefHash: vaultState.providerRefHash ?? boundRef,
+      quoteExpiry: 4_000_000_000n,
+      failureVerified: false,
+    }),
   } as unknown as PublicClient;
   return {
     payout: {
@@ -227,12 +260,12 @@ function fakePayoutDeps(cashfreeClient: CashfreeClient): { payout: PayoutDeps; s
   };
 }
 
-/** A CashfreeClient stub whose two methods return whatever this test supplies. */
+/** A sandbox-labeled CashfreeClient stub whose two methods return whatever this test supplies. */
 function stubCashfree(
   initiateTransfer: CashfreeClient["initiateTransfer"],
   getTransferStatus: CashfreeClient["getTransferStatus"],
 ): CashfreeClient {
-  return { initiateTransfer, getTransferStatus };
+  return { provider: "cashfree", initiateTransfer, getTransferStatus };
 }
 
 describe("payout handlers", { skip }, () => {
@@ -274,6 +307,9 @@ describe("payout handlers", { skip }, () => {
       const cashfree = stubCashfree(
         async (request) => {
           initiateCalls += 1;
+          // Cashfree is reached only after the reference is bound on chain.
+          assert.equal(sent.length, 1);
+          assert.equal(request.transferId, transferIdFor(orderId, 1n));
           assert.equal(request.recipientVpa, "payee@upi");
           assert.equal(request.amountInrPaise, 8_000_000n);
           return { providerEventId: "cf-success-1" };
@@ -293,7 +329,15 @@ describe("payout handlers", { skip }, () => {
       const tick = await runOnce({ pool, config, handlers: buildHandlers(null, payout) });
       assert.equal(tick.outcome, "completed");
       assert.equal(initiateCalls, 1);
+      // The only relay is markPaymentInitiated, and it carries the protocol
+      // reference for the stable transfer id.
       assert.equal(sent.length, 1);
+      const bound = decodeFunctionData({ abi: VAULT_WRITE_ABI, data: sent[0]!.data });
+      assert.equal(bound.functionName, "markPaymentInitiated");
+      assert.equal(
+        (bound.args as readonly unknown[])[2],
+        providerRefHashFor("cashfree", transferIdFor(orderId, 1n)),
+      );
 
       const job = await readJob(pool, jobId);
       assert.equal(job?.state, JobState.DONE);
@@ -394,6 +438,34 @@ describe("payout handlers", { skip }, () => {
       // initiateTransfer threw, so the worker must quarantine this rather
       // than hand it to another run: a blind retry could pay twice.
       assert.equal(job?.state, JobState.NEEDS_RECONCILIATION);
+    });
+    it("never calls Cashfree when the vault does not show PAYING under the bound reference", async () => {
+      const { orderId } = await createAssignedOrderWithQuote();
+      let initiateCalls = 0;
+      const cashfree = stubCashfree(
+        async () => {
+          initiateCalls += 1;
+          return { providerEventId: "cf-must-not-run" };
+        },
+        async () => {
+          throw new Error("not used");
+        },
+      );
+      // The relay "succeeds" but the chain still reports ASSIGNED (code 1).
+      const { payout } = fakePayoutDeps(cashfree, { stateCode: 1 });
+      const { jobId } = await enqueueJob(pool, {
+        kind: JobKind.START_PAYOUT,
+        dedupeKey: `start-payout:${orderId}:1:mismatch`,
+        orderId,
+        attemptNumber: 1n,
+      });
+
+      const tick = await runOnce({ pool, config, handlers: buildHandlers(null, payout) });
+      assert.equal(tick.outcome, "failed");
+      assert.equal(initiateCalls, 0);
+      // The bind was already attempted, so this is quarantined for a human,
+      // not retried automatically.
+      assert.equal((await readJob(pool, jobId))?.state, JobState.NEEDS_RECONCILIATION);
     });
   });
 
@@ -540,6 +612,116 @@ describe("payout handlers", { skip }, () => {
       // Only the attestation relay: markReconciling was skipped because the
       // projection already shows RECONCILING.
       assert.equal(sent.length, 1);
+    });
+
+    it("keeps the order locked and relays nothing when the provider has no record (UNKNOWN)", async () => {
+      const { orderId, intentId } = await createAssignedOrderWithQuote();
+      await markPaying(orderId, intentId);
+      const cashfree = stubCashfree(
+        async () => {
+          throw new Error("not used");
+        },
+        async (): Promise<TransferStatus> => ({
+          status: ProviderStatus.UNKNOWN,
+          providerEventId: "cf-unknown-1",
+        }),
+      );
+      const { payout, sent } = fakePayoutDeps(cashfree);
+      await enqueueJob(pool, {
+        kind: JobKind.RECONCILE_ATTEMPT,
+        dedupeKey: `reconcile:${orderId}:1`,
+        orderId,
+        attemptNumber: 1n,
+      });
+
+      const tick = await runOnce({ pool, config, handlers: buildHandlers(null, payout) });
+      assert.equal(tick.outcome, "completed");
+      assert.equal(sent.length, 0);
+      const events = await pool.query<{ provider_status: string }>(
+        "SELECT provider_status FROM provider_events WHERE provider_event_id = 'cf-unknown-1'",
+      );
+      assert.equal(events.rows[0]?.provider_status, "UNKNOWN");
+    });
+
+    it("attests the same reference START_PAYOUT bound, not the provider's own id", async () => {
+      const { orderId, intentId } = await createAssignedOrderWithQuote();
+      await markPaying(orderId, intentId);
+      const cashfree = stubCashfree(
+        async () => {
+          throw new Error("not used");
+        },
+        async (): Promise<TransferStatus> => ({
+          status: ProviderStatus.SUCCESS,
+          providerEventId: "cf-success-ref",
+        }),
+      );
+      const { payout, sent } = fakePayoutDeps(cashfree);
+      await enqueueJob(pool, {
+        kind: JobKind.RECONCILE_ATTEMPT,
+        dedupeKey: `reconcile:${orderId}:1`,
+        orderId,
+        attemptNumber: 1n,
+      });
+
+      await runOnce({ pool, config, handlers: buildHandlers(null, payout) });
+      const release = decodeFunctionData({ abi: VAULT_WRITE_ABI, data: sent.at(-1)!.data });
+      assert.equal(release.functionName, "releaseAfterSuccess");
+      const attestation = (release.args as readonly unknown[])[0] as { providerRefHash: Bytes32 };
+      assert.equal(
+        attestation.providerRefHash,
+        providerRefHashFor("cashfree", transferIdFor(orderId, 1n)),
+      );
+    });
+  });
+
+  describe("simulator mode", () => {
+    it("runs START_PAYOUT then two reconcile reads to a labeled success", async () => {
+      const { orderId, intentId } = await createAssignedOrderWithQuote();
+      const { payout, sent } = fakePayoutDeps(createCashfreeSimulator());
+      const handlers = buildHandlers(null, payout);
+      await enqueueJob(pool, {
+        kind: JobKind.START_PAYOUT,
+        dedupeKey: `start-payout:${orderId}:1`,
+        orderId,
+        attemptNumber: 1n,
+      });
+      assert.equal((await runOnce({ pool, config, handlers })).outcome, "completed");
+      // The observer would apply PaymentInitiated; here the fixture does.
+      await markPaying(orderId, intentId);
+
+      // First read: PENDING, nothing relayed.
+      assert.equal((await runOnce({ pool, config, handlers })).outcome, "completed");
+      assert.equal(sent.length, 1);
+
+      await enqueueJob(pool, {
+        kind: JobKind.RECONCILE_ATTEMPT,
+        dedupeKey: `reconcile:${orderId}:1:second`,
+        orderId,
+        attemptNumber: 1n,
+      });
+      assert.equal((await runOnce({ pool, config, handlers })).outcome, "completed");
+      const last = decodeFunctionData({ abi: VAULT_WRITE_ABI, data: sent.at(-1)!.data });
+      assert.equal(last.functionName, "releaseAfterSuccess");
+
+      const providers = await pool.query<{ provider: string }>(
+        "SELECT DISTINCT provider FROM provider_events WHERE provider_ref_hash = $1",
+        [providerRefHashFor("cashfree-simulator", transferIdFor(orderId, 1n))],
+      );
+      assert.deepEqual(
+        providers.rows.map((row) => row.provider),
+        ["cashfree-simulator"],
+      );
+    });
+
+    it("resolves a recipient starting with fail to a confirmed failure", async () => {
+      const simulator = createCashfreeSimulator();
+      const transferId = transferIdFor(hex32(), 1n);
+      await simulator.initiateTransfer({ transferId, amountInrPaise: 100n, recipientVpa: "fail@upi" });
+      assert.equal((await simulator.getTransferStatus(transferId)).status, ProviderStatus.PENDING);
+      assert.equal(
+        (await simulator.getTransferStatus(transferId)).status,
+        ProviderStatus.FINAL_FAILURE,
+      );
     });
   });
 });

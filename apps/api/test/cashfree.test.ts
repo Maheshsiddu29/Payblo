@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ProviderStatus } from "@payblo/shared";
-import { ProviderError, createCashfreeClient } from "../src/providers/cashfree.ts";
+import { createHmac } from "node:crypto";
+import {
+  ProviderError,
+  createCashfreeClient,
+  providerRefHashFor,
+  transferIdFor,
+  verifyCashfreeWebhook,
+} from "../src/providers/cashfree.ts";
 import type { FetchLike } from "../src/providers/cashfree.ts";
 
 const CONFIG = { baseUrl: "https://sandbox.cashfree.test", clientId: "client", clientSecret: "secret" };
@@ -97,5 +104,71 @@ describe("createCashfreeClient.getTransferStatus", () => {
     const client = createCashfreeClient(CONFIG, fetch);
 
     await assert.rejects(() => client.getTransferStatus("order-1:1"), ProviderError);
+  });
+});
+
+describe("Cashfree ambiguity handling", () => {
+  it("reads a 404 status as UNKNOWN, not as a failure", async () => {
+    const { fetch } = fakeFetch({ status: 404, body: { message: "not found" } });
+    const client = createCashfreeClient(CONFIG, fetch);
+    const result = await client.getTransferStatus("pb_missing");
+    assert.equal(result.status, ProviderStatus.UNKNOWN);
+  });
+
+  it("reads back an already-submitted transfer on 409 instead of submitting a new one", async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    const fetch: FetchLike = async (url, init) => {
+      calls.push({ url, method: init.method });
+      if (init.method === "POST") return { status: 409, json: async () => ({ message: "exists" }) };
+      return { status: 200, json: async () => ({ cf_transfer_id: "cf-first", status: "PENDING" }) };
+    };
+    const client = createCashfreeClient(CONFIG, fetch);
+    const result = await client.initiateTransfer({
+      transferId: "pb_same",
+      amountInrPaise: 100n,
+      recipientVpa: "a@upi",
+    });
+    assert.equal(result.providerEventId, "cf-first");
+    assert.deepEqual(
+      calls.map((call) => call.method),
+      ["POST", "GET"],
+    );
+  });
+});
+
+describe("transfer and reference ids", () => {
+  const ORDER = `0x${"ab".repeat(32)}` as const;
+
+  it("derives the same short transfer id for the same order and attempt", () => {
+    const id = transferIdFor(ORDER, 1n);
+    assert.equal(id, transferIdFor(ORDER, 1n));
+    assert.match(id, /^pb_[0-9a-f]{32}$/);
+  });
+
+  it("derives a different transfer id for a different attempt", () => {
+    assert.notEqual(transferIdFor(ORDER, 1n), transferIdFor(ORDER, 2n));
+  });
+
+  it("never lets simulator and sandbox references collide for the same transfer id", () => {
+    const id = transferIdFor(ORDER, 1n);
+    assert.notEqual(providerRefHashFor("cashfree", id), providerRefHashFor("cashfree-simulator", id));
+  });
+});
+
+describe("verifyCashfreeWebhook", () => {
+  const SECRET = "secret";
+  const BODY = '{"data":{"transfer_id":"pb_1"}}';
+  const TS = "1733450000000";
+  const SIGNATURE = createHmac("sha256", SECRET).update(TS + BODY).digest("base64");
+
+  it("accepts a signature over the exact timestamp and body", () => {
+    assert.equal(verifyCashfreeWebhook(SECRET, BODY, TS, SIGNATURE), true);
+  });
+
+  it("rejects a changed body, a changed timestamp, a wrong secret and garbage", () => {
+    assert.equal(verifyCashfreeWebhook(SECRET, `${BODY} `, TS, SIGNATURE), false);
+    assert.equal(verifyCashfreeWebhook(SECRET, BODY, "1", SIGNATURE), false);
+    assert.equal(verifyCashfreeWebhook("other", BODY, TS, SIGNATURE), false);
+    assert.equal(verifyCashfreeWebhook(SECRET, BODY, TS, "not-base64!"), false);
   });
 });
