@@ -187,7 +187,12 @@ export function makeStartPayoutHandler(deps: PayoutDeps): JobHandler {
     if (order === null) {
       throw new Error(`START_PAYOUT job ${job.jobId} names an order that does not exist`);
     }
-    if (order.state !== OrderState.ASSIGNED || order.settlerAddress === null) {
+    // The vault decides whether this attempt may start, not the projection.
+    // POST /quotes/assign queues this job as soon as the assignment confirms,
+    // usually before the observer has recorded ASSIGNED, so a projection
+    // check here would end the job as done and the payout would never start.
+    const current = await readOrder(deps.publicClient, deps.vaultAddress, order.orderId);
+    if (current.state !== OrderState.ASSIGNED || current.attempt !== job.attemptNumber) {
       // Already moved on by an earlier run of this same job, or the order
       // left ASSIGNED some other way. Either way, calling Cashfree again
       // from here could pay twice.
@@ -299,16 +304,21 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
     if (order === null) {
       throw new Error(`RECONCILE_ATTEMPT job ${job.jobId} names an order that does not exist`);
     }
-    if (order.state !== OrderState.PAYING && order.state !== OrderState.RECONCILING) {
+    // Same reason as START_PAYOUT: the vault's state is authoritative and the
+    // projection may lag it. Deciding from a lagging projection would also
+    // resend markReconciling after it already landed, which reverts.
+    const current = await readOrder(deps.publicClient, deps.vaultAddress, order.orderId);
+    if (
+      (current.state !== OrderState.PAYING && current.state !== OrderState.RECONCILING) ||
+      current.attempt !== job.attemptNumber
+    ) {
       // Resolved by an earlier run, or moved on some other way (reopened,
       // cancelled). Checking the provider again has no order left to act on.
       return;
     }
     const quote = await readQuote(context.pool, job.orderId, job.attemptNumber);
-    if (quote === null || order.settlerAddress === null) {
-      throw new Error(
-        `RECONCILE_ATTEMPT job ${job.jobId} is missing the quote or settler its attempt needs`,
-      );
+    if (quote === null) {
+      throw new Error(`RECONCILE_ATTEMPT job ${job.jobId} is missing the quote its attempt needs`);
     }
 
     const provider = deps.cashfreeClient.provider;
@@ -332,7 +342,7 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
 
     const domain: Eip712Domain = { chainId: deps.chainId, verifyingContract: deps.vaultAddress };
 
-    if (order.state !== OrderState.RECONCILING) {
+    if (current.state !== OrderState.RECONCILING) {
       // The observer has not yet applied this order's ReconciliationStarted
       // from a prior run. If a concurrent run already relayed this and the
       // chain has moved past PAYING, this call simply reverts (no second
@@ -352,7 +362,7 @@ export function makeReconcileAttemptHandler(deps: PayoutDeps): JobHandler {
     const attestation: PayoutAttestation = {
       orderId: order.orderId,
       attempt: job.attemptNumber,
-      settler: order.settlerAddress,
+      settler: current.settler,
       recipientCommitment: order.recipientCommitment,
       settlementAsset: order.settlementAsset,
       principalUsdc: quote.principalUsdc,
