@@ -6,15 +6,18 @@
   "scripts": {
     "dev": "node --watch src/server.ts",
     "start": "node dist/server.js",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && rm -rf dist/migrations && mkdir -p dist/migrations && cp src/migrations/*.sql dist/migrations/",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
-    "fastify": "5.12.8"
+    "@payblo/shared": "workspace:*",
+    "fastify": "5.12.8",
+    "pg": "8.23.1"
   },
   "devDependencies": {
     "@types/node": "22.20.7",
+    "@types/pg": "8.23.1",
     "typescript": "7.0.2"
   }
 }
