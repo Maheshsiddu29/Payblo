@@ -1,14 +1,20 @@
 import type { Pool } from "pg";
+import { createPublicClient, createWalletClient, http } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { type ApiDeps, buildApp } from "./app.ts";
-import { loadChainConfig, loadConfig, loadPersistenceConfig } from "./config.ts";
+import { type ChainConfig, loadChainConfig, loadConfig, loadPayoutConfig, loadPersistenceConfig } from "./config.ts";
 import { createPool, runMigrations } from "./db.ts";
 import { createVerifiedClient } from "./dex/client.ts";
 import {
   type ChainDeps,
+  type PayoutDeps,
   OBSERVE_INTERVAL_MS,
+  RECONCILE_INTERVAL_MS,
   buildHandlers,
   enqueueObservation,
+  enqueueReconciliationTick,
 } from "./handlers.ts";
+import { createCashfreeClient } from "./providers/cashfree.ts";
 import { recoverOnStart, startWorker } from "./worker.ts";
 
 /**
@@ -33,6 +39,45 @@ async function openChain(): Promise<ChainDeps | null> {
   if (config === null) return null;
   const client = await createVerifiedClient(config.rpcUrl, config.chainId);
   return { client, config };
+}
+
+/**
+ * Opens EX04's payout dependencies, or reports there is none.
+ *
+ * Inputs:
+ *   chainConfig - The vault's chain settings, already read for /readyz.
+ *   Reused here rather than reloaded, so both reflect the same read of the
+ *   environment. Reads COORDINATOR_PRIVATE_KEY, ATTESTOR_PRIVATE_KEY,
+ *   CASHFREE_BASE_URL, CASHFREE_CLIENT_ID and CASHFREE_CLIENT_SECRET from
+ *   the environment.
+ *
+ * Returns:
+ *   The payout dependencies, or null when EX04 is not configured.
+ *
+ * Errors:
+ *   Error - If some payout settings are present but any is missing or
+ *   invalid, or if they are set without a vault configured at all: EX04 has
+ *   nothing to relay against without one.
+ */
+function openPayout(chainConfig: ChainConfig | null): PayoutDeps | null {
+  const payoutConfig = loadPayoutConfig();
+  if (payoutConfig === null) return null;
+  if (chainConfig === null) {
+    throw new Error(
+      "COORDINATOR_PRIVATE_KEY, ATTESTOR_PRIVATE_KEY or a Cashfree setting is set, but no vault is configured (CHAIN_RPC_URL, CHAIN_ID, VAULT_ADDRESS, VAULT_START_BLOCK)",
+    );
+  }
+  const coordinatorAccount = privateKeyToAccount(payoutConfig.coordinatorPrivateKey);
+  const transport = http(chainConfig.rpcUrl);
+  return {
+    walletClient: createWalletClient({ account: coordinatorAccount, transport }),
+    publicClient: createPublicClient({ transport }),
+    attestorPrivateKey: payoutConfig.attestorPrivateKey,
+    attestorAddress: privateKeyToAccount(payoutConfig.attestorPrivateKey).address,
+    cashfreeClient: createCashfreeClient(payoutConfig.cashfree, fetch),
+    chainId: chainConfig.chainId,
+    vaultAddress: chainConfig.vaultAddress,
+  };
 }
 
 /**
@@ -89,6 +134,7 @@ async function start(): Promise<void> {
   let pool: Pool | undefined;
   let worker: { stop: () => Promise<void> } | undefined;
   let observeTimer: NodeJS.Timeout | undefined;
+  let reconcileTimer: NodeJS.Timeout | undefined;
 
   try {
     const config = loadConfig();
@@ -97,8 +143,10 @@ async function start(): Promise<void> {
 
     // Read synchronously here, ahead of openChain's RPC-verified client, so
     // /readyz can report the observed vault even before that connection is
-    // confirmed.
+    // confirmed. openPayout is synchronous too: it only builds accounts from
+    // keys already in the environment, so it carries the same reasoning.
     const chainConfig = loadChainConfig();
+    const payout = openPayout(chainConfig);
     app = buildApp({
       logger: true,
       deps:
@@ -110,6 +158,7 @@ async function start(): Promise<void> {
                 chainConfig === null
                   ? undefined
                   : { chainId: chainConfig.chainId, vaultAddress: chainConfig.vaultAddress },
+              payout: payout ?? undefined,
             },
     });
 
@@ -139,7 +188,18 @@ async function start(): Promise<void> {
         );
       }
 
-      worker = startWorker({ ...deps, handlers: buildHandlers(chain) }, 500, (tick) => {
+      if (payout === null) {
+        app.log.warn(
+          "No payout provider configured. START_PAYOUT and RECONCILE_ATTEMPT have no handler, so those jobs will fail rather than appear to succeed.",
+        );
+      } else {
+        app.log.info(
+          { vaultAddress: payout.vaultAddress, attestorAddress: payout.attestorAddress },
+          "Relaying payouts through Cashfree",
+        );
+      }
+
+      worker = startWorker({ ...deps, handlers: buildHandlers(chain, payout) }, 500, (tick) => {
         if (tick.outcome === "failed" || tick.outcome === "error") {
           app?.log.warn(tick, "Worker pass did not succeed");
         }
@@ -163,6 +223,18 @@ async function start(): Promise<void> {
         // Do not hold the process open on this timer alone.
         observeTimer.unref();
       }
+
+      if (payout !== null) {
+        // Same reasoning as the observer's ticker: nothing pushes a Cashfree
+        // status change here, so a scheduler has to ask.
+        const pollPool = deps.pool;
+        reconcileTimer = setInterval(() => {
+          void enqueueReconciliationTick(pollPool, Date.now()).catch((error: unknown) => {
+            app?.log.warn({ error: String(error) }, "Could not queue a reconciliation job");
+          });
+        }, RECONCILE_INTERVAL_MS);
+        reconcileTimer.unref();
+      }
     }
 
     await app.listen({ host: config.host, port: config.port });
@@ -173,6 +245,7 @@ async function start(): Promise<void> {
         // Stop queueing new work before draining, so the worker is not handed
         // a fresh job while it is finishing the one it holds.
         if (observeTimer !== undefined) clearInterval(observeTimer);
+        if (reconcileTimer !== undefined) clearInterval(reconcileTimer);
         await worker?.stop();
         await app?.close();
         await pool?.end();

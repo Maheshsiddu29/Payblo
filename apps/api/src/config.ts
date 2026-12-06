@@ -318,3 +318,84 @@ export function loadChainConfig(env: NodeJS.ProcessEnv = process.env): ChainConf
 
   return { rpcUrl, chainId, vaultAddress, startBlock, confirmations };
 }
+
+/** Keys and sandbox settings for EX04's payment-provider loop. */
+export type PayoutConfig = {
+  /** Signs and sends every vault write EX04 relays (assignQuote, markPaymentInitiated, markReconciling, releaseAfterSuccess, recordTerminalFailure). */
+  coordinatorPrivateKey: `0x${string}`;
+  /** Signs PayoutAttestation only. Never sends a transaction itself. */
+  attestorPrivateKey: `0x${string}`;
+  cashfree: { baseUrl: string; clientId: string; clientSecret: string };
+};
+
+/**
+ * Reads EX04's payout settings, or reports that it is not configured.
+ *
+ * Returns null rather than throwing when nothing is set, for the same
+ * reason loadChainConfig does: a process running before these keys and
+ * credentials exist is a normal state, not a misconfiguration. Once any
+ * setting is present they must all be valid, so a half-configured payout
+ * loop cannot start with some of what it needs missing.
+ *
+ * Inputs:
+ *   env - Environment to read. Defaults to the process environment.
+ *
+ * Returns:
+ *   The payout settings, or null when none are set.
+ *
+ * Errors:
+ *   Error - If some settings are present but any is missing or malformed.
+ */
+export function loadPayoutConfig(env: NodeJS.ProcessEnv = process.env): PayoutConfig | null {
+  const coordinatorKeyText = (env.COORDINATOR_PRIVATE_KEY ?? "").trim();
+  const attestorKeyText = (env.ATTESTOR_PRIVATE_KEY ?? "").trim();
+  const cashfreeBaseUrl = (env.CASHFREE_BASE_URL ?? "").trim();
+  const cashfreeClientId = (env.CASHFREE_CLIENT_ID ?? "").trim();
+  const cashfreeClientSecret = (env.CASHFREE_CLIENT_SECRET ?? "").trim();
+
+  const provided = [
+    coordinatorKeyText,
+    attestorKeyText,
+    cashfreeBaseUrl,
+    cashfreeClientId,
+    cashfreeClientSecret,
+  ].filter((value) => value.length > 0);
+  if (provided.length === 0) return null;
+
+  const coordinatorPrivateKey = requirePrivateKey(coordinatorKeyText, "COORDINATOR_PRIVATE_KEY");
+  const attestorPrivateKey = requirePrivateKey(attestorKeyText, "ATTESTOR_PRIVATE_KEY");
+  if (cashfreeBaseUrl.length === 0) throw new Error("CASHFREE_BASE_URL must be set");
+  if (cashfreeClientId.length === 0) throw new Error("CASHFREE_CLIENT_ID must be set");
+  if (cashfreeClientSecret.length === 0) throw new Error("CASHFREE_CLIENT_SECRET must be set");
+
+  return {
+    coordinatorPrivateKey,
+    attestorPrivateKey,
+    cashfree: {
+      baseUrl: cashfreeBaseUrl,
+      clientId: cashfreeClientId,
+      clientSecret: cashfreeClientSecret,
+    },
+  };
+}
+
+/**
+ * Validates and normalizes a 32-byte hex private key.
+ *
+ * Inputs:
+ *   text - Trimmed environment value.
+ *   name - Environment variable name, for the error message only.
+ *
+ * Returns:
+ *   The key, 0x-prefixed, as viem's account functions require.
+ *
+ * Errors:
+ *   Error - If text is not exactly 32 bytes of hex, with or without 0x.
+ */
+function requirePrivateKey(text: string, name: string): `0x${string}` {
+  const withoutPrefix = text.startsWith("0x") ? text.slice(2) : text;
+  if (!/^[0-9a-fA-F]{64}$/.test(withoutPrefix)) {
+    throw new Error(`${name} must be 32 bytes of hex`);
+  }
+  return `0x${withoutPrefix}`;
+}

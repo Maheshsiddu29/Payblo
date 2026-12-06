@@ -393,6 +393,52 @@ export async function countUnresolvedObservations(pool: Pool): Promise<number> {
 }
 
 /**
+ * Records one payout-provider callback or status read.
+ *
+ * The unique (provider, providerEventId) makes a duplicate or out-of-order
+ * read a no-op, the same guarantee chain_receipts gives the chain side. Only
+ * a digest of what the provider reported is kept; the raw recipient
+ * identifier never reaches this table.
+ *
+ * Inputs:
+ *   client - Client inside an open transaction, or the pool.
+ *   event.provider - Provider name, e.g. "cashfree".
+ *   event.providerEventId - The provider's own id for this read.
+ *   event.providerRefHash - keccak256 binding this event to an attempt's
+ *   providerRefHash.
+ *   event.providerStatus - Status this read reported.
+ *   event.payloadDigest - Digest of what the provider reported.
+ *
+ * Returns: nothing.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function recordProviderEvent(
+  client: Pool | PoolClient,
+  event: {
+    provider: string;
+    providerEventId: string;
+    providerRefHash: Bytes32;
+    providerStatus: ProviderStatus;
+    payloadDigest: Bytes32;
+  },
+): Promise<void> {
+  await client.query(
+    `INSERT INTO provider_events (
+       provider, provider_event_id, provider_ref_hash, provider_status, payload_digest
+     ) VALUES ($1,$2,$3,$4,$5)
+     ON CONFLICT (provider, provider_event_id) DO NOTHING`,
+    [
+      event.provider,
+      event.providerEventId,
+      parseBytes32(event.providerRefHash),
+      event.providerStatus,
+      parseBytes32(event.payloadDigest),
+    ],
+  );
+}
+
+/**
  * Records one settlement attempt.
  *
  * The database enforces what assertNextAttempt enforces in memory: an attempt
@@ -586,4 +632,100 @@ export async function readOrderView(
     attempts,
     receipts,
   };
+}
+
+/** What START_PAYOUT and RECONCILE_ATTEMPT need to act on one order, including the sealed recipient. Never serialized over HTTP. */
+export type PayoutOrder = {
+  orderId: Bytes32;
+  intentId: Bytes32;
+  state: OrderState;
+  attempt: bigint;
+  settlerAddress: Address | null;
+  chainId: bigint;
+  vaultAddress: Address;
+  recipientCommitment: Bytes32;
+  settlementAsset: Address;
+  sealedRecipient: { ciphertext: Buffer; iv: Buffer; tag: Buffer };
+};
+
+/**
+ * Reads one order joined with the intent fields a payout needs: the
+ * recipient's sealed ciphertext and the invariant fields (recipient
+ * commitment, settlement asset) a quote does not carry.
+ *
+ * Unlike readOrderView, this is never returned over HTTP: the sealed
+ * recipient it carries must only reach openRecipient, inside the process
+ * that calls the payout provider.
+ *
+ * Inputs:
+ *   client - Client inside an open transaction, or the pool.
+ *   orderId - Order to read.
+ *
+ * Returns:
+ *   The order for payout, or null when no order with that id exists.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function readOrderForPayout(
+  client: Pool | PoolClient,
+  orderId: Bytes32,
+): Promise<PayoutOrder | null> {
+  const result = await client.query(
+    `SELECT o.order_id, o.intent_id, o.state, o.attempt::text AS attempt,
+            o.settler_address, o.chain_id::text AS chain_id, o.vault_address,
+            i.recipient_commitment, i.settlement_asset,
+            i.recipient_ciphertext, i.recipient_iv, i.recipient_tag
+       FROM orders o
+       JOIN intents i ON i.intent_id = o.intent_id
+      WHERE o.order_id = $1`,
+    [parseBytes32(orderId)],
+  );
+  const row = result.rows[0];
+  if (row === undefined) return null;
+  return {
+    orderId: parseBytes32(row.order_id),
+    intentId: parseBytes32(row.intent_id),
+    state: row.state as OrderState,
+    attempt: amountFromDecimalString(row.attempt),
+    settlerAddress: row.settler_address === null ? null : parseAddress(row.settler_address),
+    chainId: amountFromDecimalString(row.chain_id),
+    vaultAddress: parseAddress(row.vault_address),
+    recipientCommitment: parseBytes32(row.recipient_commitment),
+    settlementAsset: parseAddress(row.settlement_asset),
+    sealedRecipient: {
+      ciphertext: row.recipient_ciphertext,
+      iv: row.recipient_iv,
+      tag: row.recipient_tag,
+    },
+  };
+}
+
+/**
+ * Lists the order and attempt of every order currently in one state.
+ *
+ * For RECONCILE_ATTEMPT's ticker: nothing pushes a status change from
+ * Cashfree, so a periodic scan is what notices a reconciling order exists
+ * at all, the same reason OBSERVE_ORDER is polled rather than triggered.
+ *
+ * Inputs:
+ *   pool - Database pool.
+ *   state - State to match, e.g. "RECONCILING".
+ *
+ * Returns:
+ *   Order and attempt pairs currently in that state.
+ *
+ * Errors: None specific. A driver failure propagates unchanged.
+ */
+export async function listOrderAttemptsByState(
+  pool: Pool,
+  state: OrderState,
+): Promise<Array<{ orderId: Bytes32; attempt: bigint }>> {
+  const result = await pool.query<{ order_id: string; attempt: string }>(
+    `SELECT order_id, attempt::text AS attempt FROM orders WHERE state = $1`,
+    [state],
+  );
+  return result.rows.map((row) => ({
+    orderId: parseBytes32(row.order_id),
+    attempt: amountFromDecimalString(row.attempt),
+  }));
 }

@@ -12,6 +12,7 @@ import {
   createIntent,
 } from "../src/intents.ts";
 import {
+  JobKind,
   JobState,
   claimJob,
   enqueueJob,
@@ -25,12 +26,19 @@ import {
   DuplicateAttemptError,
   OrderIdentityMismatchError,
   applyChainObservation,
+  listOrderAttemptsByState,
+  readOrderForPayout,
   recordAttempt,
+  recordProviderEvent,
   recordUnresolvedObservation,
 } from "../src/orders.ts";
+import { DuplicateQuoteError, recordQuote, readQuote } from "../src/quotes.ts";
 import { readCursor } from "../src/chain/observer.ts";
 import { runOnce } from "../src/worker.ts";
 import type { JobHandler } from "../src/worker.ts";
+import type { Account, Chain, PublicClient, Transport, WalletClient } from "viem";
+import { sign, privateKeyToAddress } from "viem/accounts";
+import { type Quote, hashQuote } from "@payblo/shared";
 
 /**
  * These tests need a real PostgreSQL. They verify row locking, unique
@@ -155,6 +163,153 @@ async function createIntentWithOrder(
     }),
   );
   return { intentId: record.intentId, orderId };
+}
+
+/**
+ * Creates an intent and order, then advances it to ASSIGNED with attempt 1
+ * and SETTLER bound, as a real QuoteAssigned observation would.
+ *
+ * Inputs:
+ *   caller - Owner the intent belongs to.
+ *
+ * Returns:
+ *   The intent and order id, now in ASSIGNED.
+ *
+ * Errors:
+ *   ProtocolError - If the generated request is invalid.
+ */
+async function createAssignedOrder(
+  caller: { ownerId: string; ownerAddress: Address } = { ownerId: "demo", ownerAddress: OWNER },
+): Promise<{ intentId: Bytes32; orderId: Bytes32 }> {
+  const { intentId, orderId } = await createIntentWithOrder(caller);
+  await withTransaction(pool, (client) =>
+    applyChainObservation(client, {
+      chainId: 296n,
+      txHash: hex32(),
+      logIndex: 0,
+      blockNumber: 2n,
+      blockHash: hex32(),
+      txIndex: 0,
+      kind: "QuoteAssigned",
+      orderId,
+      intentId,
+      ownerAddress: caller.ownerAddress,
+      vaultAddress: VAULT,
+      state: OrderState.ASSIGNED,
+      attempt: 1n,
+      settlerAddress: SETTLER,
+      providerRefHash: null,
+      providerStatus: ProviderStatus.NONE,
+      terminalFailureVerified: false,
+      setsAttempt: true,
+      setsSettler: true,
+      setsProviderRefHash: true,
+      recordsAttempt: true,
+    }),
+  );
+  return { intentId, orderId };
+}
+
+/**
+ * Builds a Quote for one assigned order, with a well-formed but not
+ * cryptographically verified signature: recordQuote stores what it is given
+ * and leaves verifying the signer to buildAssignQuoteCall, which is already
+ * tested separately against real signatures.
+ *
+ * Inputs:
+ *   orderId - Order the quote assigns.
+ *   overrides - Fields to replace.
+ *
+ * Returns:
+ *   The quote and a signature shaped like a real one.
+ *
+ * Errors: None.
+ */
+function quoteFor(orderId: Bytes32, overrides: Partial<Quote> = {}): { quote: Quote; signature: `0x${string}` } {
+  const quote: Quote = {
+    orderId,
+    attempt: 1n,
+    settler: SETTLER,
+    recipientCommitment: hex32(),
+    settlementAsset: ASSET,
+    principalUsdc: 1_000_000n,
+    feeUsdc: 10_000n,
+    amountInrPaise: 8_000_000n,
+    expiry: nowSeconds() + 3600n,
+    nonce: BigInt(Math.floor(Math.random() * 1_000_000_000)),
+    ...overrides,
+  };
+  return { quote, signature: `0x${"cd".repeat(65)}` };
+}
+
+const QUOTE_SETTLER_KEY = `0x${"ee".repeat(32)}` as `0x${string}`;
+
+/**
+ * Builds a Quote for one order, actually signed by QUOTE_SETTLER_KEY over
+ * its EIP-712 digest, for the route tests that relay through
+ * buildAssignQuoteCall and need a signature that recovers correctly.
+ *
+ * Inputs:
+ *   orderId - Order the quote assigns.
+ *   domain - chainId and verifyingContract to sign against.
+ *   overrides - Fields to replace before signing.
+ *
+ * Returns:
+ *   The quote, signed with settler set to QUOTE_SETTLER_KEY's address.
+ *
+ * Errors: None.
+ */
+async function signedQuoteFor(
+  orderId: Bytes32,
+  domain: { chainId: bigint; verifyingContract: Address },
+  overrides: Partial<Quote> = {},
+): Promise<{ quote: Quote; signature: `0x${string}` }> {
+  const { quote: base } = quoteFor(orderId, {
+    settler: privateKeyToAddress(QUOTE_SETTLER_KEY) as Address,
+    ...overrides,
+  });
+  const digest = hashQuote(domain, base);
+  const signature = await sign({ hash: digest, privateKey: QUOTE_SETTLER_KEY, to: "hex" });
+  return { quote: base, signature };
+}
+
+/**
+ * Builds a fake payout dependency for POST /quotes/assign: a wallet client
+ * that records what it was sent and returns a fixed hash, and a public
+ * client that reports it was mined. Never touches a real RPC endpoint.
+ *
+ * Inputs:
+ *   domain - chainId and vaultAddress to report as this payout's target.
+ *
+ * Returns:
+ *   payout - What ApiDeps.payout needs.
+ *   sentTransactions - Every argument sendTransaction was called with.
+ *
+ * Errors: None.
+ */
+function fakePayout(domain: { chainId: bigint; vaultAddress: Address }): {
+  payout: {
+    walletClient: WalletClient<Transport, Chain | undefined, Account>;
+    publicClient: PublicClient;
+    chainId: bigint;
+    vaultAddress: Address;
+  };
+  sentTransactions: unknown[];
+} {
+  const sentTransactions: unknown[] = [];
+  const walletClient = {
+    sendTransaction: async (args: unknown) => {
+      sentTransactions.push(args);
+      return hex32();
+    },
+  } as unknown as WalletClient<Transport, Chain | undefined, Account>;
+  const publicClient = {
+    waitForTransactionReceipt: async () => ({ status: "success", blockNumber: 7n }),
+  } as unknown as PublicClient;
+  return {
+    payout: { walletClient, publicClient, chainId: domain.chainId, vaultAddress: domain.vaultAddress },
+    sentTransactions,
+  };
 }
 
 /**
@@ -1004,6 +1159,209 @@ describe("persistence", { skip }, () => {
       });
       assert.equal(response.statusCode, 422);
       assert.equal(response.json().error, "INVALID_ADDRESS");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("persists a quote and reads back its economics by order and attempt", async () => {
+    const { orderId } = await createAssignedOrder();
+    const { quote, signature } = quoteFor(orderId);
+    const domain = { chainId: 296n, verifyingContract: VAULT };
+
+    await recordQuote(pool, domain, quote, signature);
+
+    const record = await readQuote(pool, orderId, 1n);
+    assert.ok(record !== null);
+    assert.equal(record.settlerAddress, SETTLER);
+    assert.equal(record.principalUsdc, quote.principalUsdc);
+    assert.equal(record.feeUsdc, quote.feeUsdc);
+    assert.equal(record.amountInrPaise, quote.amountInrPaise);
+  });
+
+  it("returns null from readQuote when no quote was ever assigned for that attempt", async () => {
+    const { orderId } = await createAssignedOrder();
+    const record = await readQuote(pool, orderId, 2n);
+    assert.equal(record, null);
+  });
+
+  it("rejects recording the same signed quote twice", async () => {
+    const { orderId } = await createAssignedOrder();
+    const { quote, signature } = quoteFor(orderId);
+    const domain = { chainId: 296n, verifyingContract: VAULT };
+
+    await recordQuote(pool, domain, quote, signature);
+    await assert.rejects(() => recordQuote(pool, domain, quote, signature), DuplicateQuoteError);
+  });
+
+  it("records a payout-provider event once and ignores a repeat of the same provider event id", async () => {
+    const providerRefHash = hex32();
+    const event = {
+      provider: "cashfree",
+      providerEventId: `evt-${randomBytes(6).toString("hex")}`,
+      providerRefHash,
+      providerStatus: ProviderStatus.INITIATED,
+      payloadDigest: hex32(),
+    };
+
+    await recordProviderEvent(pool, event);
+    // A duplicate read (e.g. a retried webhook) must be a no-op, not a
+    // second row or a thrown unique-violation.
+    await recordProviderEvent(pool, event);
+
+    const rows = await pool.query<{ total: string }>(
+      "SELECT count(*)::text AS total FROM provider_events WHERE provider_event_id = $1",
+      [event.providerEventId],
+    );
+    assert.equal(rows.rows[0]?.total, "1");
+  });
+
+  it("reads an order for payout with its sealed recipient and invariant fields", async () => {
+    const { intentId, orderId } = await createAssignedOrder();
+
+    const order = await readOrderForPayout(pool, orderId);
+    assert.ok(order !== null);
+    assert.equal(order.orderId, orderId);
+    assert.equal(order.intentId, intentId);
+    assert.equal(order.state, OrderState.ASSIGNED);
+    assert.equal(order.attempt, 1n);
+    assert.equal(order.settlerAddress, SETTLER);
+    assert.equal(order.settlementAsset, ASSET);
+    assert.ok(Buffer.isBuffer(order.sealedRecipient.ciphertext));
+    assert.ok(order.sealedRecipient.ciphertext.length > 0);
+  });
+
+  it("returns null from readOrderForPayout for an order id that does not exist", async () => {
+    const order = await readOrderForPayout(pool, hex32());
+    assert.equal(order, null);
+  });
+
+  it("lists only the orders currently in the requested state", async () => {
+    const { orderId: assignedOrderId } = await createAssignedOrder();
+    const { orderId: lockedOrderId } = await createIntentWithOrder();
+
+    const assigned = await listOrderAttemptsByState(pool, OrderState.ASSIGNED);
+    assert.ok(assigned.some((entry) => entry.orderId === assignedOrderId && entry.attempt === 1n));
+    assert.ok(!assigned.some((entry) => entry.orderId === lockedOrderId));
+
+    const locked = await listOrderAttemptsByState(pool, OrderState.LOCKED);
+    assert.ok(locked.some((entry) => entry.orderId === lockedOrderId));
+    assert.ok(!locked.some((entry) => entry.orderId === assignedOrderId));
+  });
+
+  it("answers 503 for POST /quotes/assign when no payout provider is configured", async () => {
+    const app = buildApp({ deps: { pool, config } });
+    try {
+      const { orderId } = await createIntentWithOrder();
+      const domain = { chainId: 296n, verifyingContract: VAULT };
+      const { quote, signature } = await signedQuoteFor(orderId, domain);
+
+      const response = await app.inject({
+        method: "POST",
+        url: "/quotes/assign",
+        headers: { authorization: `Bearer ${TOKEN}` },
+        payload: {
+          quote: {
+            ...quote,
+            attempt: quote.attempt.toString(),
+            principalUsdc: quote.principalUsdc.toString(),
+            feeUsdc: quote.feeUsdc.toString(),
+            amountInrPaise: quote.amountInrPaise.toString(),
+            expiry: quote.expiry.toString(),
+            nonce: quote.nonce.toString(),
+          },
+          signature,
+        },
+      });
+      assert.equal(response.statusCode, 503);
+      assert.equal(response.json().error, "PAYOUT_NOT_CONFIGURED");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("relays, persists and enqueues START_PAYOUT for a validly signed quote", async () => {
+    const { orderId } = await createIntentWithOrder();
+    const domain = { chainId: 296n, verifyingContract: VAULT };
+    const { payout, sentTransactions } = fakePayout({ chainId: domain.chainId, vaultAddress: VAULT });
+    const app = buildApp({ deps: { pool, config, payout } });
+    try {
+      const { quote, signature } = await signedQuoteFor(orderId, domain);
+
+      const response = await app.inject({
+        method: "POST",
+        url: "/quotes/assign",
+        headers: { authorization: `Bearer ${TOKEN}` },
+        payload: {
+          quote: {
+            ...quote,
+            attempt: quote.attempt.toString(),
+            principalUsdc: quote.principalUsdc.toString(),
+            feeUsdc: quote.feeUsdc.toString(),
+            amountInrPaise: quote.amountInrPaise.toString(),
+            expiry: quote.expiry.toString(),
+            nonce: quote.nonce.toString(),
+          },
+          signature,
+        },
+      });
+
+      assert.equal(response.statusCode, 201);
+      const body = response.json() as { orderId: string; attempt: string; startPayoutJobId: string };
+      assert.equal(body.orderId, orderId);
+      assert.equal(body.attempt, "1");
+      // The quote was relayed as a real transaction, not skipped.
+      assert.equal(sentTransactions.length, 1);
+
+      const record = await readQuote(pool, orderId, 1n);
+      assert.ok(record !== null);
+      assert.equal(record.feeUsdc, quote.feeUsdc);
+
+      const job = await readJob(pool, body.startPayoutJobId);
+      assert.ok(job !== null);
+      assert.equal(job.kind, JobKind.START_PAYOUT);
+      assert.equal(job.orderId, orderId);
+      assert.equal(job.attemptNumber, 1n);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("rejects a quote whose signature does not recover to the claimed settler", async () => {
+    const { orderId } = await createIntentWithOrder();
+    const domain = { chainId: 296n, verifyingContract: VAULT };
+    const { payout, sentTransactions } = fakePayout({ chainId: domain.chainId, vaultAddress: VAULT });
+    const app = buildApp({ deps: { pool, config, payout } });
+    try {
+      // Signed correctly, then the settler field is swapped afterward, so
+      // the signature no longer recovers to the claimed settler.
+      const { quote, signature } = await signedQuoteFor(orderId, domain);
+      const tamperedSettler = quote.settler === ASSET ? SETTLER : ASSET;
+
+      const response = await app.inject({
+        method: "POST",
+        url: "/quotes/assign",
+        headers: { authorization: `Bearer ${TOKEN}` },
+        payload: {
+          quote: {
+            ...quote,
+            settler: tamperedSettler,
+            attempt: quote.attempt.toString(),
+            principalUsdc: quote.principalUsdc.toString(),
+            feeUsdc: quote.feeUsdc.toString(),
+            amountInrPaise: quote.amountInrPaise.toString(),
+            expiry: quote.expiry.toString(),
+            nonce: quote.nonce.toString(),
+          },
+          signature,
+        },
+      });
+
+      assert.equal(response.statusCode, 422);
+      assert.equal(response.json().error, "UNAUTHORIZED_ATTESTATION");
+      // Nothing was relayed or persisted off the back of a forged signature.
+      assert.equal(sentTransactions.length, 0);
+      assert.equal(await readQuote(pool, orderId, 1n), null);
     } finally {
       await app.close();
     }
