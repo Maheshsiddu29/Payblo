@@ -246,3 +246,221 @@ export function loadPersistenceConfig(
     maxDailyDebitUsdc,
   };
 }
+
+/** Where the vault lives, for the chain observer. */
+export type ChainConfig = {
+  rpcUrl: string;
+  chainId: bigint;
+  vaultAddress: Address;
+  /** Block the vault was deployed in. The observer starts here. */
+  startBlock: bigint;
+  /**
+   * Blocks to stay behind the head. Hedera reaches consensus before a block is
+   * exposed, so zero is correct there, but a chain that can reorganize needs a
+   * margin or the observer records state that is later undone.
+   */
+  confirmations: bigint;
+};
+
+/**
+ * Reads the chain observer's settings, or reports that it is not configured.
+ *
+ * Returns null rather than throwing when nothing is set, because a vault that
+ * has not been deployed yet is the normal state before EX01 is broadcast. Once
+ * any of the settings is present they must all be valid: a half-configured
+ * observer would read the wrong vault or the wrong chain.
+ *
+ * Inputs:
+ *   env - Environment to read. Defaults to the process environment.
+ *
+ * Returns:
+ *   The chain settings, or null when none are set.
+ *
+ * Errors:
+ *   Error - If some settings are present but any is missing or malformed.
+ */
+export function loadChainConfig(env: NodeJS.ProcessEnv = process.env): ChainConfig | null {
+  const rpcUrl = (env.CHAIN_RPC_URL ?? "").trim();
+  const chainIdText = (env.CHAIN_ID ?? "").trim();
+  const vaultText = (env.VAULT_ADDRESS ?? "").trim();
+  const startBlockText = (env.VAULT_START_BLOCK ?? "").trim();
+
+  const provided = [rpcUrl, chainIdText, vaultText, startBlockText].filter(
+    (value) => value.length > 0,
+  );
+  if (provided.length === 0) return null;
+
+  if (rpcUrl.length === 0) throw new Error("CHAIN_RPC_URL must be set to observe a vault");
+  if (!/^[0-9]+$/.test(chainIdText)) throw new Error("CHAIN_ID must be a positive integer");
+  const chainId = BigInt(chainIdText);
+  if (chainId <= 0n) throw new Error("CHAIN_ID must be a positive integer");
+
+  let vaultAddress: Address;
+  try {
+    vaultAddress = parseAddress(vaultText as Address);
+  } catch {
+    throw new Error("VAULT_ADDRESS must be 20 bytes of hex");
+  }
+
+  if (!/^[0-9]+$/.test(startBlockText)) {
+    throw new Error("VAULT_START_BLOCK must be a non-negative integer");
+  }
+  const startBlock = BigInt(startBlockText);
+
+  const confirmationsText = (env.CHAIN_CONFIRMATIONS ?? "").trim();
+  let confirmations = 0n;
+  if (confirmationsText.length > 0) {
+    if (!/^[0-9]+$/.test(confirmationsText)) {
+      throw new Error("CHAIN_CONFIRMATIONS must be a non-negative integer");
+    }
+    confirmations = BigInt(confirmationsText);
+  }
+
+  return { rpcUrl, chainId, vaultAddress, startBlock, confirmations };
+}
+
+/** Keys and sandbox settings for EX04's payment-provider loop. */
+export type PayoutConfig = {
+  /** Signs and sends every vault write EX04 relays (assignQuote, markPaymentInitiated, markReconciling, releaseAfterSuccess, recordTerminalFailure). */
+  coordinatorPrivateKey: `0x${string}`;
+  /** Signs PayoutAttestation only. Never sends a transaction itself. Always a different key from the coordinator's. */
+  attestorPrivateKey: `0x${string}`;
+  /**
+   * "sandbox" calls Cashfree's sandbox Payouts API. "simulator" uses an
+   * in-process stand-in that is labeled as such everywhere it records
+   * evidence, for demos without sandbox credentials.
+   */
+  cashfreeMode: "sandbox" | "simulator";
+  /** Sandbox settings. Null in simulator mode. */
+  cashfree: { baseUrl: string; clientId: string; clientSecret: string } | null;
+};
+
+/**
+ * Reads EX04's payout settings, or reports that it is not configured.
+ *
+ * Returns null rather than throwing when nothing is set, for the same
+ * reason loadChainConfig does: a process running before these keys and
+ * credentials exist is a normal state, not a misconfiguration. Once any
+ * setting is present they must all be valid, so a half-configured payout
+ * loop cannot start with some of what it needs missing.
+ *
+ * Inputs:
+ *   env - Environment to read. Defaults to the process environment.
+ *
+ * Returns:
+ *   The payout settings, or null when none are set.
+ *
+ * Errors:
+ *   Error - If some settings are present but any is missing or malformed,
+ *   if CASHFREE_MODE is not "sandbox" or "simulator", or if the coordinator
+ *   and attestor keys are the same key.
+ */
+export function loadPayoutConfig(env: NodeJS.ProcessEnv = process.env): PayoutConfig | null {
+  const coordinatorKeyText = (env.COORDINATOR_PRIVATE_KEY ?? "").trim();
+  const attestorKeyText = (env.ATTESTOR_PRIVATE_KEY ?? "").trim();
+  const modeText = (env.CASHFREE_MODE ?? "").trim();
+  const cashfreeBaseUrl = (env.CASHFREE_BASE_URL ?? "").trim();
+  const cashfreeClientId = (env.CASHFREE_CLIENT_ID ?? "").trim();
+  const cashfreeClientSecret = (env.CASHFREE_CLIENT_SECRET ?? "").trim();
+
+  const provided = [
+    coordinatorKeyText,
+    attestorKeyText,
+    modeText,
+    cashfreeBaseUrl,
+    cashfreeClientId,
+    cashfreeClientSecret,
+  ].filter((value) => value.length > 0);
+  if (provided.length === 0) return null;
+
+  const coordinatorPrivateKey = requirePrivateKey(coordinatorKeyText, "COORDINATOR_PRIVATE_KEY");
+  const attestorPrivateKey = requirePrivateKey(attestorKeyText, "ATTESTOR_PRIVATE_KEY");
+  // The attestor is the verifier the vault trusts for terminal outcomes. If
+  // it shared the coordinator's key, the role that starts a payout could
+  // also declare it finished, which is the separation the vault exists for.
+  if (coordinatorPrivateKey.toLowerCase() === attestorPrivateKey.toLowerCase()) {
+    throw new Error("COORDINATOR_PRIVATE_KEY and ATTESTOR_PRIVATE_KEY must be different keys");
+  }
+
+  if (modeText !== "sandbox" && modeText !== "simulator") {
+    throw new Error('CASHFREE_MODE must be "sandbox" or "simulator"');
+  }
+  if (modeText === "simulator") {
+    return { coordinatorPrivateKey, attestorPrivateKey, cashfreeMode: "simulator", cashfree: null };
+  }
+
+  if (cashfreeBaseUrl.length === 0) throw new Error("CASHFREE_BASE_URL must be set");
+  if (cashfreeClientId.length === 0) throw new Error("CASHFREE_CLIENT_ID must be set");
+  if (cashfreeClientSecret.length === 0) throw new Error("CASHFREE_CLIENT_SECRET must be set");
+
+  return {
+    coordinatorPrivateKey,
+    attestorPrivateKey,
+    cashfreeMode: "sandbox",
+    cashfree: {
+      baseUrl: cashfreeBaseUrl,
+      clientId: cashfreeClientId,
+      clientSecret: cashfreeClientSecret,
+    },
+  };
+}
+
+/**
+ * Validates and normalizes a 32-byte hex private key.
+ *
+ * Inputs:
+ *   text - Trimmed environment value.
+ *   name - Environment variable name, for the error message only.
+ *
+ * Returns:
+ *   The key, 0x-prefixed, as viem's account functions require.
+ *
+ * Errors:
+ *   Error - If text is not exactly 32 bytes of hex, with or without 0x.
+ */
+function requirePrivateKey(text: string, name: string): `0x${string}` {
+  const withoutPrefix = text.startsWith("0x") ? text.slice(2) : text;
+  if (!/^[0-9a-fA-F]{64}$/.test(withoutPrefix)) {
+    throw new Error(`${name} must be 32 bytes of hex`);
+  }
+  return `0x${withoutPrefix}`;
+}
+
+/** Hedera Consensus Service settings for publishing outbox receipts. */
+export type HcsConfig = {
+  /** Account that pays for each message, e.g. 0.0.12345. */
+  operatorId: string;
+  /** That account's private key, DER or hex. Never logged. */
+  operatorKey: string;
+  /** Topic receipts are published to, e.g. 0.0.67890. */
+  topicId: string;
+};
+
+/**
+ * Reads HCS publishing settings, or reports that HCS is not configured.
+ *
+ * Testnet only: there is no network setting, and the transport always uses
+ * Hedera testnet, so a misconfiguration can never publish to mainnet.
+ *
+ * Inputs:
+ *   env - Environment to read. Defaults to the process environment.
+ *
+ * Returns:
+ *   The settings, or null when none are set.
+ *
+ * Errors:
+ *   Error - If some settings are present but any is missing, or an account
+ *   or topic id is not in shard.realm.num form.
+ */
+export function loadHcsConfig(env: NodeJS.ProcessEnv = process.env): HcsConfig | null {
+  const operatorId = (env.HEDERA_OPERATOR_ID ?? "").trim();
+  const operatorKey = (env.HEDERA_OPERATOR_KEY ?? "").trim();
+  const topicId = (env.HCS_TOPIC_ID ?? "").trim();
+  if ([operatorId, operatorKey, topicId].every((value) => value.length === 0)) return null;
+
+  const entityId = /^\d+\.\d+\.\d+$/;
+  if (!entityId.test(operatorId)) throw new Error("HEDERA_OPERATOR_ID must look like 0.0.12345");
+  if (operatorKey.length === 0) throw new Error("HEDERA_OPERATOR_KEY must be set");
+  if (!entityId.test(topicId)) throw new Error("HCS_TOPIC_ID must look like 0.0.12345");
+  return { operatorId, operatorKey, topicId };
+}

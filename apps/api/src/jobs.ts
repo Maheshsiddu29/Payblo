@@ -29,6 +29,8 @@ export const JobState = {
 export type JobState = (typeof JobState)[keyof typeof JobState];
 
 export type Job = {
+  /** Fences the current claim. Null unless the job is CLAIMED. */
+  claimToken: string | null;
   /** BIGSERIAL, kept as a string so a large id never loses precision. */
   jobId: string;
   kind: string;
@@ -52,7 +54,8 @@ const MAX_ERROR_LENGTH = 500;
 const JOB_COLUMNS = `
   job_id::text AS job_id, kind, dedupe_key, order_id, intent_id,
   attempt_number::text AS attempt_number, state, attempts_made, max_attempts,
-  (effect_started_at IS NOT NULL) AS effect_started, last_error
+  (effect_started_at IS NOT NULL) AS effect_started, last_error,
+  claim_token::text AS claim_token
 `;
 
 /**
@@ -80,7 +83,9 @@ function rowToJob(row: {
   max_attempts: number;
   effect_started: boolean;
   last_error: string | null;
+  claim_token: string | null;
 }): Job {
+
   return {
     jobId: row.job_id,
     kind: row.kind,
@@ -94,6 +99,8 @@ function rowToJob(row: {
     maxAttempts: row.max_attempts,
     effectStarted: row.effect_started,
     lastError: row.last_error,
+    // Present only while the job is CLAIMED; null for every other state.
+    claimToken: row.claim_token,
   };
 }
 
@@ -215,6 +222,7 @@ export async function claimJob(
         SET state = 'CLAIMED',
             lease_owner = $1,
             lease_expires_at = now() + make_interval(secs => $2::double precision),
+            claim_token = gen_random_uuid(),
             attempts_made = attempts_made + 1,
             updated_at = now()
       WHERE job_id = (
@@ -252,15 +260,21 @@ export async function claimJob(
  *
  * Errors: None specific. A driver failure propagates unchanged.
  */
-export async function markEffectStarted(pool: Pool, jobId: string): Promise<boolean> {
+export async function markEffectStarted(
+  pool: Pool,
+  jobId: string,
+  claimToken: string,
+): Promise<boolean> {
   const result = await pool.query(
     `UPDATE jobs
-        SET effect_started_at = COALESCE(effect_started_at, now()),
+        SET effect_started_at = now(),
             updated_at = now()
       WHERE job_id = $1::bigint
+        AND claim_token = $2::uuid
         AND state = 'CLAIMED'
-        AND lease_expires_at > now()`,
-    [jobId],
+        AND lease_expires_at > now()
+        AND effect_started_at IS NULL`,
+    [jobId, claimToken],
   );
   return result.rowCount === 1;
 }
@@ -277,13 +291,19 @@ export async function markEffectStarted(pool: Pool, jobId: string): Promise<bool
  *
  * Errors: None specific. A driver failure propagates unchanged.
  */
-export async function completeJob(pool: Pool, jobId: string): Promise<boolean> {
+export async function completeJob(
+  pool: Pool,
+  jobId: string,
+  claimToken: string,
+): Promise<boolean> {
   const result = await pool.query(
     `UPDATE jobs
         SET state = 'DONE', lease_owner = NULL, lease_expires_at = NULL,
-            last_error = NULL, updated_at = now()
-      WHERE job_id = $1::bigint AND state = 'CLAIMED'`,
-    [jobId],
+            claim_token = NULL, last_error = NULL, updated_at = now()
+      WHERE job_id = $1::bigint
+        AND claim_token = $2::uuid
+        AND state = 'CLAIMED'`,
+    [jobId, claimToken],
   );
   return result.rowCount === 1;
 }
@@ -311,6 +331,7 @@ export async function completeJob(pool: Pool, jobId: string): Promise<boolean> {
 export async function failJob(
   pool: Pool,
   jobId: string,
+  claimToken: string,
   reason: string,
 ): Promise<JobState> {
   const result = await pool.query<{ state: string }>(
@@ -329,15 +350,18 @@ export async function failJob(
             END,
             lease_owner = NULL,
             lease_expires_at = NULL,
+            claim_token = NULL,
             last_error = $2,
             updated_at = now()
-      WHERE job_id = $1::bigint AND state = 'CLAIMED'
+      WHERE job_id = $1::bigint
+        AND claim_token = $4::uuid
+        AND state = 'CLAIMED'
       RETURNING state`,
-    [jobId, reason.slice(0, MAX_ERROR_LENGTH), MAX_BACKOFF_SECONDS],
+    [jobId, reason.slice(0, MAX_ERROR_LENGTH), MAX_BACKOFF_SECONDS, claimToken],
   );
   const row = result.rows[0];
   if (row === undefined) {
-    throw new Error(`Job ${jobId} was not claimed, so it cannot be failed`);
+    throw new Error(`Job ${jobId} is not held by this claim, so it cannot be failed`);
   }
   return row.state as JobState;
 }
@@ -372,6 +396,7 @@ export async function recoverExpiredLeases(
             END,
             lease_owner = NULL,
             lease_expires_at = NULL,
+            claim_token = NULL,
             last_error = COALESCE(last_error, 'Lease expired before the job finished'),
             updated_at = now()
       WHERE state = 'CLAIMED' AND lease_expires_at <= now()

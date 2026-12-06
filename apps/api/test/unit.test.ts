@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { ProtocolError } from "@payblo/shared";
 import { buildApp } from "../src/app.ts";
-import { loadPersistenceConfig, tokenDigest } from "../src/config.ts";
+import { loadHcsConfig, loadPayoutConfig, loadPersistenceConfig, tokenDigest } from "../src/config.ts";
 import { RateLimiter, authenticate } from "../src/auth.ts";
 import { createPool } from "../src/db.ts";
 import { openRecipient, requestDigest, sealRecipient } from "../src/intents.ts";
@@ -373,3 +373,70 @@ test(
 );
 test("an unsafe schema name is refused before connecting", createPoolRejectsUnsafeSearchPath);
 test("a generated recipient salt is 32 bytes", saltIsThirtyTwoBytes);
+
+const COORDINATOR_KEY = "aa".repeat(32);
+const ATTESTOR_KEY = "bb".repeat(32);
+
+test("payout settings are absent when nothing is set", () => {
+  assert.equal(loadPayoutConfig({}), null);
+});
+
+test("payout settings in simulator mode need no Cashfree credentials", () => {
+  const config = loadPayoutConfig({
+    COORDINATOR_PRIVATE_KEY: COORDINATOR_KEY,
+    ATTESTOR_PRIVATE_KEY: ATTESTOR_KEY,
+    CASHFREE_MODE: "simulator",
+  });
+  assert.equal(config?.cashfreeMode, "simulator");
+  assert.equal(config?.cashfree, null);
+});
+
+test("payout settings in sandbox mode require every Cashfree credential", () => {
+  assert.throws(
+    () =>
+      loadPayoutConfig({
+        COORDINATOR_PRIVATE_KEY: COORDINATOR_KEY,
+        ATTESTOR_PRIVATE_KEY: ATTESTOR_KEY,
+        CASHFREE_MODE: "sandbox",
+        CASHFREE_BASE_URL: "https://sandbox.cashfree.com",
+      }),
+    /CASHFREE_CLIENT_ID/,
+  );
+});
+
+test("payout settings refuse the same key for coordinator and attestor", () => {
+  assert.throws(
+    () =>
+      loadPayoutConfig({
+        COORDINATOR_PRIVATE_KEY: COORDINATOR_KEY,
+        ATTESTOR_PRIVATE_KEY: `0x${COORDINATOR_KEY.toUpperCase()}`,
+        CASHFREE_MODE: "simulator",
+      }),
+    /must be different keys/,
+  );
+});
+
+test("payout settings refuse an unknown CASHFREE_MODE", () => {
+  assert.throws(
+    () =>
+      loadPayoutConfig({
+        COORDINATOR_PRIVATE_KEY: COORDINATOR_KEY,
+        ATTESTOR_PRIVATE_KEY: ATTESTOR_KEY,
+        CASHFREE_MODE: "live",
+      }),
+    /CASHFREE_MODE/,
+  );
+});
+
+test("HCS settings are absent when nothing is set, and refuse malformed ids", () => {
+  assert.equal(loadHcsConfig({}), null);
+  assert.throws(
+    () => loadHcsConfig({ HEDERA_OPERATOR_ID: "12345", HEDERA_OPERATOR_KEY: "k", HCS_TOPIC_ID: "0.0.1" }),
+    /HEDERA_OPERATOR_ID/,
+  );
+  assert.throws(() => loadHcsConfig({ HEDERA_OPERATOR_ID: "0.0.1" }), /HEDERA_OPERATOR_KEY/);
+  assert.deepEqual(
+    loadHcsConfig({ HEDERA_OPERATOR_ID: "0.0.1", HEDERA_OPERATOR_KEY: "k", HCS_TOPIC_ID: "0.0.2" }),
+    { operatorId: "0.0.1", operatorKey: "k", topicId: "0.0.2" },
+  );
+});
